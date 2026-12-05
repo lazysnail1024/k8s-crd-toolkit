@@ -3,7 +3,7 @@
   "consumers": {
     "argocd-lsp": {
       "repository": "https://github.com/lazysnail1024/argocd-lsp.git",
-      "commit": "90dc95f0415e51a889a4ecac85ee136890a9ce15",
+      "commit": "b874622b3887493c79047f0861ba6bc9b6d844b0",
       "command": "./cmd/argocd-ls",
       "binaryName": "argocd-ls",
       "binaryEnv": "ARGOCD_E2E_BINARY",
@@ -12,7 +12,7 @@
     },
     "argo-workflows-lsp": {
       "repository": "https://github.com/lazysnail1024/argo-workflows-lsp.git",
-      "commit": "6d8f57772ba7163cfe176c134a00bd2df012edfc",
+      "commit": "b173bf1babf6ec2d1c8633be286defe701a79b9a",
       "command": "./cmd/argo-workflows-ls",
       "binaryName": "argo-workflows-ls",
       "binaryEnv": "ARGO_WORKFLOWS_E2E_BINARY",
