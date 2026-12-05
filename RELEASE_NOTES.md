@@ -45,7 +45,7 @@ These changes preserve the public contract, input/work/depth budgets, cancellati
 - Go 1.27.3; the YAML parser requires CGO and a C compiler for the target platform.
 - Native verification platforms: Linux amd64/arm64, macOS amd64/arm64 and Windows amd64.
 - The library provides no standalone LSP, Zed extension, Argo-specific rules, schema registry or cluster access.
-- Publishing a tag does not upgrade either plugin. Each records its actual implementation commit and contract in `contracts/toolkit.lock.json`; see the [consumer boundary](docs/architecture.md#%E4%B8%A4%E4%B8%AA%E6%8F%92%E4%BB%B6%E7%9A%84%E5%AE%9E%E9%99%85%E5%BC%95%E7%94%A8%E4%B8%8E%E9%9A%94%E7%A6%BB).
+- Publishing a tag does not upgrade either plugin. Each records its actual implementation commit and contract in `contracts/toolkit.lock.json`; see the [consumer boundary](docs/architecture.md#downstream-lsp-consumers-and-isolation).
 - Vendoring must retain the grammar's tree-sitter headers, the go-tree-sitter native include and source directories, and third-party licenses and provenance.
 
 ## Relationship between releases and ongoing development

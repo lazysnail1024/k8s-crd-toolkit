@@ -30,7 +30,7 @@ func yamlValueCases() {
 	check("ordinary-retention", plain.Origin == nil && plain.Nodes == 0 && plain.LogicalNodes == 0 && len(plain.Shared) == 0)
 	check("caller-selected-fields", plain.Fields["apiVersion"] == "example.io/v1" && plain.Fields["kind"] == "Widget")
 
-	text := "label: 😀\r\nfirst: &first {name: first, selected: 1}\r\nsecond: &second {name: second, extra: 2}\r\nmerged: {<<: [*first, *second], selected: 3}\r\nuse: *first\r\nindependent: yes\r\n"
+	text := "label: \U0001f600\r\nfirst: &first {name: first, selected: 1}\r\nsecond: &second {name: second, extra: 2}\r\nmerged: {<<: [*first, *second], selected: 3}\r\nuse: *first\r\nindependent: yes\r\n"
 	snapshot, graph, err := project(text, options)
 	check("graph-projects", err == nil)
 	if err == nil {

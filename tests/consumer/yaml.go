@@ -9,7 +9,7 @@ import (
 
 func yamlCases() {
 	ctx := context.Background()
-	input := "---\na: 1\na: 2\nblock: |\n  ---\n  hi\nref: *x\n---\n- \u4e2d\n- 😀\n---\n"
+	input := "---\na: 1\na: 2\nblock: |\n  ---\n  hi\nref: *x\n---\n- \u4e2d\n- \U0001f600\n---\n"
 	v, e := yamlview.Parse(ctx, snap(input))
 	check("parse", e == nil)
 	ds := v.Documents()
@@ -28,7 +28,7 @@ func yamlCases() {
 			check("members-copy", r.Members()[0].Key.Raw() == "a")
 		}
 		els := ds[1].Root().Elements()
-		check("sequence", len(els) == 2 && els[0].Raw() == "\u4e2d" && els[1].Raw() == "😀")
+		check("sequence", len(els) == 2 && els[0].Raw() == "\u4e2d" && els[1].Raw() == "\U0001f600")
 		if len(els) > 0 {
 			els[0] = yamlview.Node{}
 			check("elements-copy", ds[1].Root().Elements()[0].Raw() == "\u4e2d")
