@@ -32,7 +32,7 @@ func yamlValueCommentCases() {
 		{"anchor-merge", "base: &base {a: one}\nuse: {<<: *base, b: two} # tail\n", `{"base":{"a":"one"},"use":{"a":"one","b":"two"}}`},
 		{"end-marker", "---\na: one # inside\n... # tail\n", `{"a":"one"}`},
 		{"crlf", "a: |+\r\n  line\r\n\r\n# tail\r\n", `{"a":"line\n\n"}`},
-		{"unicode-comment", "a: one\n# 注释😀\n", `{"a":"one"}`},
+		{"unicode-comment", "a: one\n# \u6ce8\u91ca\U0001f600\n", `{"a":"one"}`},
 	} {
 		snapshot := snap(test.text)
 		view, parseErr := yamlview.Parse(ctx, snapshot)
@@ -90,7 +90,7 @@ func yamlValueCommentCases() {
 		check("comment-invalid-tab-gap-"+test.name, ok)
 	}
 
-	stream := snap("a: 😀\r\n# first\r\n---\r\nbase: &base one\r\nuse: *base # last\r\n")
+	stream := snap("a: \U0001f600\r\n# first\r\n---\r\nbase: &base one\r\nuse: *base # last\r\n")
 	view, err := yamlview.Parse(ctx, stream)
 	ok := err == nil && len(view.Documents()) == 2
 	if ok {
@@ -98,7 +98,7 @@ func yamlValueCommentCases() {
 		second, secondErr := yamlvalue.Project(ctx, stream, view.Documents()[1], options)
 		firstJSON, _ := json.Marshal(first.Value)
 		secondJSON, _ := json.Marshal(second.Value)
-		ok = firstErr == nil && secondErr == nil && string(firstJSON) == `{"a":"😀"}` && string(secondJSON) == `{"base":"one","use":"one"}`
+		ok = firstErr == nil && secondErr == nil && string(firstJSON) == "{\"a\":\"\U0001f600\"}" && string(secondJSON) == `{"base":"one","use":"one"}`
 		if ok {
 			origin := second.Origin.At([]string{"use"})
 			position, posErr := stream.Position(origin.Node.Span().Start)

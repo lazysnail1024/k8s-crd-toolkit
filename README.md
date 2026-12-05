@@ -56,7 +56,7 @@ The native parser lazily starts two private workers pinned to OS threads and reu
 
 ## Argo consumers
 
-[zed-argocd](https://github.com/lazysnail1024/zed-argocd) and [zed-argo-workflows](https://github.com/lazysnail1024/zed-argo-workflows) independently own their LSP, domain rules, version catalogues, diagnostics, edits and Zed adapters. Each pins an exact module implementation, contract snapshot, checksums and native dependency inputs. Publishing a toolkit tag does not upgrade either consumer or an already published plugin.
+[argocd-lsp](https://github.com/lazysnail1024/argocd-lsp) and [argo-workflows-lsp](https://github.com/lazysnail1024/argo-workflows-lsp) independently own their LSP servers, domain rules, version catalogs, diagnostics, and edits (with [zed-argocd](https://github.com/lazysnail1024/zed-argocd) and [zed-argo-workflows](https://github.com/lazysnail1024/zed-argo-workflows) packaging the corresponding Zed adapters). Each LSP server pins an exact module implementation, contract snapshot, checksums, and native dependency inputs. Publishing a toolkit tag does not upgrade either consumer or an already published plugin.
 
 Use each consumer's `contracts/toolkit.lock.json` for its actual dependency identity. Reproducible consumers should pin a reviewed version or full commit and retain `go.sum` and the required native sources. See [architecture](docs/architecture.md) for module ownership and integration boundaries.
 
@@ -64,12 +64,12 @@ Use each consumer's `contracts/toolkit.lock.json` for its actual dependency iden
 
 ```sh
 GOWORK=off CGO_ENABLED=1 go build ./...
-python3 tests/native.py --expected-platform linux/amd64
+go -C tools/devtool run . native-consumer --expected-platform linux/amd64
 ```
 
-Choose the actual host: `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64` or `windows/amd64`. Cross-compilation does not replace native execution. Python 3 is used for repository verification and source snapshots, not at consumer runtime.
+Choose the actual host: `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64` or `windows/amd64`. Cross-compilation does not replace native execution. All repository verification, snapshotting, mutation ablation, fuzzing, and downstream checks run in pure Go via `tools/devtool`.
 
-The full CI plan executes independent Go module consumers and deterministic fuzz seeds on all five platforms. Linux jobs cover race checks, buildable ablations, source delivery, property relations, mutation fuzzing and pinned downstream LSP consumers. `Toolkit required` verifies the selected jobs and evidence from the same run attempt. PRs limited to the three explicitly allowlisted top-level prose files can select an exclusion plan; changes under `docs/` or `tests/` select the full plan. Main, scheduled and manual runs always use the full plan. Publication additionally requires that the accepted commit is still main. Existing tags and releases are never overwritten. See the [verification guide](tests/README.md) and [release notes](RELEASE_NOTES.md).
+The CI workflow executes independent Go module consumers and deterministic fuzz seeds on all five native platforms (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`). Linux jobs cover `go vet`, `-race` checks, probes, all 35 buildable behavior ablations, offline empty-cache source delivery, deterministic property relations, Go mutation fuzzing, and pinned pure-Go downstream LSP consumers. `Toolkit required` verifies all upstream jobs and fresh reports from the same run attempt and commit. Publication additionally requires that the accepted commit is still `main`; existing tags and releases are never overwritten. See the [verification guide](tests/README.md) and [release notes](RELEASE_NOTES.md).
 
 ## Documentation and licenses
 
