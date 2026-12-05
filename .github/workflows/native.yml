@@ -116,11 +116,12 @@ jobs:
             artifacts/cache/compiler.txt
             yamlview/**/*.inc
             yamlview/**/*.h
-      - name: Vet public packages and devtool
+      - name: Vet public packages, repo hygiene, and devtool
         shell: bash
         run: |
           go vet ./...
           go -C tools/devtool vet ./...
+          go -C tools/devtool run . lint-repo
       - name: Verify bounded query lock boundaries
         shell: bash
         run: go test -race -count=1 ./index

@@ -1,6 +1,6 @@
 # k8s-crd-toolkit v0.0.1-alpha.2
 
-The public alpha tag named by `VERSION` is delivered as a **Go module source dependency**; it contains no standalone executable. This tag uses the `toolkit-design-6` contract. This file describes the scope of the tag; for the current implementation on `main`, see the [README](README.md), the [public contract](CONTRACT.md) and the [architecture](docs/architecture.md).
+The public alpha tag named by `VERSION` is delivered as a **Go module source dependency**; it contains no standalone executable. This tag uses the `toolkit-design-6` contract. This file describes the scope of the tag; for the current implementation on `main`, see the [README](README.md) and the [public contract](CONTRACT.md).
 
 ## Capabilities
 
@@ -45,11 +45,11 @@ These changes preserve the public contract, input/work/depth budgets, cancellati
 - Go 1.27.3; the YAML parser requires CGO and a C compiler for the target platform.
 - Native verification platforms: Linux amd64/arm64, macOS amd64/arm64 and Windows amd64.
 - The library provides no standalone LSP, Zed extension, Argo-specific rules, schema registry or cluster access.
-- Publishing a tag does not upgrade either plugin. Each records its actual implementation commit and contract in `contracts/toolkit.lock.json`; see the [consumer boundary](docs/architecture.md#downstream-lsp-consumers-and-isolation).
+- Publishing a tag does not upgrade either plugin. Each records its actual implementation commit and contract in `contracts/toolkit.lock.json`; see [Argo consumers](README.md#argo-consumers).
 - Vendoring must retain the grammar's tree-sitter headers, the go-tree-sitter native include and source directories, and third-party licenses and provenance.
 
 ## Relationship between releases and ongoing development
 
 Published tags and releases keep their original contents. Later changes on `main` do not enter `v0.0.1-alpha.2`, and they do not claim that newer tests were run against this tag. The release workflow creates a release only after full main-branch acceptance, only while the accepted commit is still the remote `main`, and only when the tag is unused; existing releases are never overwritten.
 
-A new version must update `VERSION` and this file explicitly and run the current acceptance process in the [verification guide](tests/README.md). This project is still alpha; the public interface is not yet stable.
+A new version must update `VERSION` and this file explicitly and run the current acceptance process in [DEVELOPMENT.md](DEVELOPMENT.md). This project is still alpha; the public interface is not yet stable.

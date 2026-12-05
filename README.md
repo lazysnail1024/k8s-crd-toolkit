@@ -58,7 +58,7 @@ The native parser lazily starts two private workers pinned to OS threads and reu
 
 [argocd-lsp](https://github.com/lazysnail1024/argocd-lsp) and [argo-workflows-lsp](https://github.com/lazysnail1024/argo-workflows-lsp) independently own their LSP servers, domain rules, version catalogs, diagnostics, and edits (with [zed-argocd](https://github.com/lazysnail1024/zed-argocd) and [zed-argo-workflows](https://github.com/lazysnail1024/zed-argo-workflows) packaging the corresponding Zed adapters). Each LSP server pins an exact module implementation, contract snapshot, checksums, and native dependency inputs. Publishing a toolkit tag does not upgrade either consumer or an already published plugin.
 
-Use each consumer's `contracts/toolkit.lock.json` for its actual dependency identity. Reproducible consumers should pin a reviewed version or full commit and retain `go.sum` and the required native sources. See [architecture](docs/architecture.md) for module ownership and integration boundaries.
+Use each consumer's `contracts/toolkit.lock.json` for its actual dependency identity. Reproducible consumers should pin a reviewed version or full commit and retain `go.sum`.
 
 ## Validation and publication
 
@@ -69,16 +69,13 @@ go -C tools/devtool run . native-consumer --expected-platform linux/amd64
 
 Choose the actual host: `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64` or `windows/amd64`. Cross-compilation does not replace native execution. All repository verification, snapshotting, mutation ablation, fuzzing, and downstream checks run in pure Go via `tools/devtool`.
 
-The CI workflow executes independent Go module consumers and deterministic fuzz seeds on all five native platforms (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`). Linux jobs cover `go vet`, `-race` checks, probes, all 35 buildable behavior ablations, offline empty-cache source delivery, deterministic property relations, Go mutation fuzzing, and pinned pure-Go downstream LSP consumers. `Toolkit required` verifies all upstream jobs and fresh reports from the same run attempt and commit. Publication additionally requires that the accepted commit is still `main`; existing tags and releases are never overwritten. See the [verification guide](tests/README.md) and [release notes](RELEASE_NOTES.md).
+The CI workflow executes independent Go module consumers and deterministic fuzz seeds on all five native platforms (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`). Linux jobs cover `go vet`, `lint-repo`, `-race` checks, probes, all 35 buildable behavior ablations, offline empty-cache source delivery, deterministic property relations, Go mutation fuzzing, and pinned pure-Go downstream LSP consumers. `Toolkit required` verifies all upstream jobs and fresh reports from the same run attempt and commit. Publication additionally requires that the accepted commit is still `main`; existing tags and releases are never overwritten. See [DEVELOPMENT.md](DEVELOPMENT.md) and [release notes](RELEASE_NOTES.md).
 
 ## Documentation and licenses
 
-- [Architecture and consumer boundaries](docs/architecture.md)
 - [Public API contract](CONTRACT.md)
 - [Contributor commands](DEVELOPMENT.md)
-- [Verification and distribution](tests/README.md)
-- [Lessons and regression evidence](docs/lessons-learned.md)
-- [Documentation index](docs/README.md)
+- [Release notes](RELEASE_NOTES.md)
 
 First-party code and documentation use [MIT](LICENSE). Third-party code retains its own licenses. [go.mod](go.mod) and [go.sum](go.sum) pin tree-sitter Go v0.25.0, jsonschema/v6 v6.0.3, yaml.v3 v3.0.1 and sigs YAML v1.6.0. The YAML grammar uses tree-sitter-yaml `a1c4812a73ec` with the local bounded-scanner patch; see its [source and license notices](yamlview/internal/parser/grammar/README.md).
 
