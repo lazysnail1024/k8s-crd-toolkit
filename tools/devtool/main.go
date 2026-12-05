@@ -110,11 +110,11 @@ func catch(fn func()) (err error) {
 }
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: devtool <snapshot|fuzz-seeds|native-consumer|consumer-stage|delivery|ablate|fuzz|downstream|verify-ci> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: devtool <snapshot|fuzz-seeds|native-consumer|consumer-stage|delivery|ablate|fuzz|downstream|verify-ci|lint-repo> [flags]")
 		os.Exit(2)
 	}
 	sub := os.Args[1]
-	fn := map[string]func([]string){"snapshot": cmdSnapshot, "fuzz-seeds": cmdFuzzSeeds, "native-consumer": cmdNativeConsumer, "consumer-stage": cmdConsumerStage, "delivery": cmdDelivery, "ablate": cmdAblate, "fuzz": cmdFuzz, "downstream": cmdDownstream, "verify-ci": cmdVerifyCI}[sub]
+	fn := map[string]func([]string){"snapshot": cmdSnapshot, "fuzz-seeds": cmdFuzzSeeds, "native-consumer": cmdNativeConsumer, "consumer-stage": cmdConsumerStage, "delivery": cmdDelivery, "ablate": cmdAblate, "fuzz": cmdFuzz, "downstream": cmdDownstream, "verify-ci": cmdVerifyCI, "lint-repo": cmdLintRepo}[sub]
 	if err := catch(func() { require(fn != nil, "unknown subcommand %q", sub); fn(os.Args[2:]) }); err != nil {
 		fmt.Fprintf(os.Stderr, "devtool %s: %v\n", sub, err)
 		os.Exit(1)
