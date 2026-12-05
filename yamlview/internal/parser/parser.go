@@ -4,52 +4,43 @@ package parser
 import (
 	"context"
 	"fmt"
-	yaml "github.com/lazysnail1024/k8s-crd-toolkit/yamlview/internal/parser/grammar"
-	sitter "github.com/tree-sitter/go-tree-sitter"
 	"runtime"
 	"sync"
+
+	yaml "github.com/lazysnail1024/k8s-crd-toolkit/yamlview/internal/parser/grammar"
+	sitter "github.com/tree-sitter/go-tree-sitter"
 )
 
-type Node struct {
-	Kind             string
-	Start, End       int
-	Damaged, Missing bool
-	Children         []Node
-	Fields           []string
-}
+type (
+	Node struct {
+		Kind             string
+		Start, End       int
+		Damaged, Missing bool
+		Children         []Node
+		Fields           []string
+	}
+	parseCall struct {
+		ctx    context.Context
+		text   string
+		data   []byte
+		parser *sitter.Parser
+	}
+	parseJob struct {
+		call   *parseCall
+		result chan parseResult
+	}
+	parseResult struct {
+		tree *sitter.Tree
+		err  error
+	}
+)
 
-// A call owns its parser and input across native timeout slices. Only the
-// worker receiving the job may access them; the result hands ownership back.
-type parseCall struct {
-	ctx    context.Context
-	text   string
-	data   []byte
-	parser *sitter.Parser
-}
-
-type parseJob struct {
-	call   *parseCall
-	result chan parseResult
-}
-
-type parseResult struct {
-	tree *sitter.Tree
-	err  error
-}
-
-var parseJobs = make(chan parseJob)
-var startParsers sync.Once
 var (
+	parseJobs    = make(chan parseJob)
+	startParsers sync.Once
 	yamlLanguage *sitter.Language
 	kindNames    []string
 )
-
-// A separate frame releases each job before the worker waits again. Each
-// native slice yields to other callers, including small foreground parses.
-func runJob(job parseJob) {
-	tree, err := job.call.slice()
-	job.result <- parseResult{tree, err}
-}
 
 func Parse(ctx context.Context, text string) (Node, error) {
 	if err := ctx.Err(); err != nil {
@@ -57,32 +48,28 @@ func Parse(ctx context.Context, text string) (Node, error) {
 	}
 	startParsers.Do(func() {
 		yamlLanguage = sitter.NewLanguage(yaml.Language())
-		kindCount := yamlLanguage.NodeKindCount()
-		kindNames = make([]string, kindCount)
-		for id := uint32(0); id < kindCount; id++ {
+		kindNames = make([]string, yamlLanguage.NodeKindCount())
+		for id := range kindNames {
 			kindNames[id] = yamlLanguage.NodeKindForId(uint16(id))
 		}
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			go func() {
 				runtime.LockOSThread()
-				for {
-					runJob(<-parseJobs)
+				for job := range parseJobs {
+					tree, err := job.call.slice()
+					job.result <- parseResult{tree, err}
 				}
 			}()
 		}
 	})
-	result := make(chan parseResult, 1)
-	job := parseJob{&parseCall{ctx: ctx, text: text}, result}
+	job := parseJob{&parseCall{ctx: ctx, text: text}, make(chan parseResult, 1)}
 	select {
 	case parseJobs <- job:
 	case <-ctx.Done():
 		return Node{}, ctx.Err()
 	}
 	for {
-		// An admitted call must await cleanup even after cancellation. A nil
-		// result means native parsing paused; enqueue its next slice behind
-		// callers already waiting instead of occupying a worker until complete.
-		value := <-result
+		value := <-job.result
 		if value.err != nil {
 			return Node{}, value.err
 		}
@@ -93,23 +80,18 @@ func Parse(ctx context.Context, text string) (Node, error) {
 		parseJobs <- job
 	}
 }
-
 func (call *parseCall) closeParser() {
 	if call.parser != nil {
 		call.parser.Close()
 		call.parser = nil
 	}
-	call.data = nil
-	call.text = ""
+	call.data, call.text = nil, ""
 }
-
 func (call *parseCall) slice() (*sitter.Tree, error) {
 	if err := call.ctx.Err(); err != nil {
 		call.closeParser()
 		return nil, err
 	}
-	// The scanner's budget flag is thread-local; parser/scanner state belongs
-	// to this call. Reset and inspect the flag within each pinned native slice.
 	yaml.Begin()
 	if call.parser == nil {
 		call.parser = sitter.NewParser()
@@ -117,10 +99,7 @@ func (call *parseCall) slice() (*sitter.Tree, error) {
 			call.closeParser()
 			return nil, err
 		}
-		call.data = []byte(call.text)
-		call.text = ""
-		// v0.25.0 leaks the progress-options handle. Nil options release the
-		// input handle. Native timeouts pause the same parser and input.
+		call.data, call.text = []byte(call.text), ""
 		call.parser.SetTimeoutMicros(10000)
 	}
 	tree := call.parser.Parse(call.data, nil)
@@ -146,7 +125,6 @@ func nodeKind(n *sitter.Node) string {
 	}
 	return n.Kind()
 }
-
 func copyNode(ctx context.Context, n *sitter.Node, depth int, checkDamage bool) (Node, error) {
 	if e := ctx.Err(); e != nil {
 		return Node{}, e
@@ -158,29 +136,23 @@ func copyNode(ctx context.Context, n *sitter.Node, depth int, checkDamage bool) 
 	if depth > 256 {
 		return Node{}, fmt.Errorf("yamlview: depth exceeds 256")
 	}
-	var damaged, missing bool
+	damaged, missing := k == "ERROR", false
 	if checkDamage {
 		hasErr := n.HasError()
-		missing = hasErr && n.IsMissing()
-		damaged = hasErr || k == "ERROR"
-	} else if k == "ERROR" {
-		damaged = true
+		missing, damaged = hasErr && n.IsMissing(), hasErr || damaged
 	}
 	r := Node{Kind: k, Start: int(n.StartByte()), End: int(n.EndByte()), Damaged: damaged, Missing: missing}
-	// Clean leaf scalars and aliases carry only internal token children that
-	// yamlview never reads for structure, issues, or trailing comment bounds.
 	if !damaged && (k == "plain_scalar" || k == "double_quote_scalar" || k == "single_quote_scalar" || k == "alias") {
 		return r, nil
 	}
-	namedChildren := n.NamedChildCount()
-	wantFields := k == "block_mapping_pair" || k == "flow_pair"
-	if namedChildren > 0 {
-		r.Children = make([]Node, 0, namedChildren)
+	named, wantFields := n.NamedChildCount(), k == "block_mapping_pair" || k == "flow_pair"
+	if named > 0 {
+		r.Children = make([]Node, 0, named)
 		if wantFields {
-			r.Fields = make([]string, 0, namedChildren)
+			r.Fields = make([]string, 0, named)
 		}
 	}
-	for i := uint(0); i < namedChildren; i++ {
+	for i := uint(0); i < named; i++ {
 		c, e := copyNode(ctx, n.NamedChild(i), depth, damaged)
 		if e != nil {
 			return Node{}, e
@@ -190,15 +162,9 @@ func copyNode(ctx context.Context, n *sitter.Node, depth int, checkDamage bool) 
 			r.Fields = append(r.Fields, n.FieldNameForNamedChild(uint32(i)))
 		}
 	}
-	// Missing punctuation is anonymous in Tree-sitter, but still represents
-	// observable syntax damage and must survive the copied tree for Issues.
-	// Missing children contribute to the parent error cost. A clean subtree
-	// cannot contain one, so avoid a second C traversal for valid YAML.
 	if r.Damaged {
-		children := n.ChildCount()
-		for i := uint(0); i < children; i++ {
-			child := n.Child(i)
-			if child.IsMissing() && !child.IsNamed() {
+		for i := uint(0); i < n.ChildCount(); i++ {
+			if child := n.Child(i); child.IsMissing() && !child.IsNamed() {
 				r.Children = append(r.Children, Node{Kind: nodeKind(child), Start: int(child.StartByte()), End: int(child.EndByte()), Damaged: true, Missing: true})
 				if wantFields {
 					r.Fields = append(r.Fields, "")

@@ -38,14 +38,12 @@ privilege alternative).
 
 | Stage | Primary Consumer Files | Verified Behavior |
 | --- | --- | --- |
-| `source`, `edit` | [`consumer/main.go`](consumer/main.go) | UTF-8/UTF-16/CRLF coordinates, sequential edits, base revision, expected-text and overlap checks |
-| `yaml`, `audit` | [`consumer/yaml.go`](consumer/yaml.go), [`consumer/audit.go`](consumer/audit.go) | YAML structure, damage recovery, duplicate keys, unexpanded aliases/merges, spans |
-| `yamlvalue` | [`consumer/yamlvalue.go`](consumer/yamlvalue.go), [`consumer/yamlvalue_comments.go`](consumer/yamlvalue_comments.go), [`consumer/yamlvalue_keys.go`](consumer/yamlvalue_keys.go) | Strict effective values, origins, shared anchors, tag policy, budgets, trailing comment spans and allocations |
+| `source`, `edit`, `properties` | [`consumer/main.go`](consumer/main.go) | UTF-8/UTF-16/CRLF coordinates, sequential edits, base revision, expected-text, overlap, and 16-seed property checks |
+| `yaml`, `audit`, `budget`, `resume`, `retention`, `resources` | [`consumer/yaml.go`](consumer/yaml.go) | YAML structure, damage recovery, limits, scanner serialization, sliced resume, context release, and process RSS growth |
+| `yamlvalue` | [`consumer/yamlvalue.go`](consumer/yamlvalue.go) | Strict effective values, origins, shared anchors, tag policy, budgets, trailing comment spans and allocations |
 | `schemaquery` | [`consumer/schemaquery.go`](consumer/schemaquery.go) | Compiled `jsonschema/v6` lookup, refs, combinators, sibling constraints, `oneOf`, budgets, unsupported shapes |
-| `budget`, `resume` | [`consumer/budget.go`](consumer/budget.go), [`consumer/resume.go`](consumer/resume.go) | Input/document/depth limits, scanner serialization, sliced resume, cancellation |
-| `retention`, `resources` | [`consumer/retention.go`](consumer/retention.go), [`consumer/main.go`](consumer/main.go) | Context release after success/error/cancel, native resource cleanup, process RSS growth |
-| `index` | [`consumer/index.go`](consumer/index.go), [`consumer/index_context.go`](consumer/index_context.go), [`consumer/index_prefix.go`](consumer/index_prefix.go), [`consumer/relations.go`](consumer/relations.go), [`consumer/reuse.go`](consumer/reuse.go) | Tickets, missing targets, ambiguity, semantic vs location invalidation, prefix filtering, context work budgets, memory ownership |
-| `workspace` | [`consumer/workspace.go`](consumer/workspace.go), [`consumer/coordination.go`](consumer/coordination.go), [`consumer/workqueue.go`](consumer/workqueue.go) | Open buffers, disk read tickets, priority fairness, work reservations, scanner promotion, reconciliation |
+| `index` | [`consumer/index.go`](consumer/index.go), [`consumer/relations.go`](consumer/relations.go) | Tickets, reuse, missing targets, ambiguity, semantic vs location invalidation, prefix filtering, context work budgets, memory ownership |
+| `workspace` | [`consumer/workspace.go`](consumer/workspace.go), [`consumer/workqueue.go`](consumer/workqueue.go) | Open buffers, disk read tickets, priority fairness, coordination, work reservations, scanner promotion, reconciliation |
 | `probes` | [`probes/index-query/main.go`](probes/index-query/main.go), [`probes/index-scope/main.go`](probes/index-scope/main.go) | Large-scope bounded query correctness/allocations and pending-file state query invariants |
 
 ```sh
@@ -102,7 +100,7 @@ go -C tools/devtool run . fuzz --seconds 60
 ```
 
 - `properties` runs 16 deterministic seeds (12 sequential edits each) in
-  [`consumer/properties.go`](consumer/properties.go) and checks exact inventory
+  [`consumer/main.go`](consumer/main.go) and checks exact inventory
   against [`property-contract.json`](property-contract.json).
 - `fuzz-seeds` replays all 9 deterministic Go fuzz seeds (`FuzzCoordinates`: 4,
   `FuzzAtomicEdit`: 2, `FuzzParseRecovery`: 3) on the native host.

@@ -1,33 +1,24 @@
 package yamlvalue
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
+
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
 	yamlv3 "gopkg.in/yaml.v3"
 	"sigs.k8s.io/yaml"
-	"strings"
 )
 
-// plainIdentifierKey proves that an unadorned, plain ASCII identifier
-// survives the pinned yaml.v2 scalar and JSON decoders as the same string.
-// In yaml.v2 resolve.go, only a sign, digit, or dot can enter numeric or
-// timestamp resolution. This alphabet also excludes merge and YAML syntax;
-// the remaining possible implicit types are the boolean and null spellings.
-// Uncertain cases still use strictScalar, including mixed-case spellings
-// that yaml.v2 actually treats as strings.
 func plainIdentifierKey(n *yamlv3.Node) (string, bool) {
 	key := n.Value
 	if n.Kind != yamlv3.ScalarNode || n.Tag != "!!str" || n.Style != 0 || n.Anchor != "" || len(key) == 0 || len(key) > 128 {
 		return "", false
 	}
-	for i := 0; i < len(key); i++ {
-		c := key[i]
-		if c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || i > 0 && (c == '-' || c >= '0' && c <= '9') {
-			continue
+	for i := range len(key) {
+		if c := key[i]; c != '_' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(i > 0 && (c == '-' || c >= '0' && c <= '9')) {
+			return "", false
 		}
-		return "", false
 	}
 	if len(key) <= 5 {
 		switch strings.ToLower(key) {
@@ -37,63 +28,49 @@ func plainIdentifierKey(n *yamlv3.Node) (string, bool) {
 	}
 	return key, true
 }
-
-// Selected root fields are bounded scalar facts, never a partial value tree.
-// Unrelated recursive values do not erase independently known fields.
-// strictScalar preserves the pinned strict YAML scalar semantics for values
-// and the bounded ownership lookup. It does not expand aliases or collections.
 func strictScalar(n *yamlv3.Node) (any, error) {
 	if n == nil || n.Kind != yamlv3.ScalarNode || (n.Tag != "" && !strings.HasPrefix(n.LongTag(), "tag:yaml.org,2002:")) {
-		return nil, projectionFailure("Only standard YAML scalars can establish values")
+		return nil, projErr("Only standard YAML scalars can establish values")
 	}
 	if len(n.Value) > 1024*1024 {
-		return nil, &Error{"INPUT_BUDGET_EXCEEDED", "scalar exceeds 1 MiB limit"}
+		return nil, budgetErr("scalar exceeds 1 MiB limit")
 	}
-	var value any
-	if n.Tag == "!!str" && (n.Style&(yamlv3.TaggedStyle|yamlv3.DoubleQuotedStyle|yamlv3.SingleQuotedStyle|yamlv3.LiteralStyle|yamlv3.FoldedStyle)) != 0 {
-		value = n.Value
-	} else {
-		text := n.Value
-		if n.Style&yamlv3.TaggedStyle != 0 {
-			quoted, _ := json.Marshal(n.Value)
-			text = n.ShortTag() + " " + string(quoted)
-		}
-		data, err := yaml.YAMLToJSONStrict([]byte(text))
-		if err != nil {
-			return nil, projectionFailure("Scalar cannot be projected safely: " + err.Error())
-		}
-		decoder := json.NewDecoder(bytes.NewReader(data))
-		decoder.UseNumber()
-		if err = decoder.Decode(&value); err != nil {
-			return nil, projectionFailure(err.Error())
-		}
-		switch value.(type) {
-		case map[string]any, []any:
-			return nil, projectionFailure("Scalar decoding changed its structural kind")
-		}
+	if n.Tag == "!!str" && n.Style&(yamlv3.TaggedStyle|yamlv3.DoubleQuotedStyle|yamlv3.SingleQuotedStyle|yamlv3.LiteralStyle|yamlv3.FoldedStyle) != 0 {
+		return n.Value, nil
+	}
+	text := n.Value
+	if n.Style&yamlv3.TaggedStyle != 0 {
+		quoted, _ := json.Marshal(n.Value)
+		text = n.ShortTag() + " " + string(quoted)
+	}
+	data, err := yaml.YAMLToJSONStrict([]byte(text))
+	if err != nil {
+		return nil, projErr("Scalar cannot be projected safely: " + err.Error())
+	}
+	value, err := decodeJSONNumber(data)
+	if err != nil {
+		return nil, err
+	}
+	switch value.(type) {
+	case map[string]any, []any:
+		return nil, projErr("Scalar decoding changed its structural kind")
 	}
 	return value, nil
 }
-
 func selectedFields(ctx context.Context, root *yamlv3.Node, names []string) map[string]string {
-	remaining := maxProjectionNodes
-	active := map[*yamlv3.Node]bool{}
+	remaining, active := maxProjectionNodes, map[*yamlv3.Node]bool{}
 	resolve := func(n *yamlv3.Node) *yamlv3.Node {
-		seen := map[*yamlv3.Node]bool{}
-		for n != nil && n.Kind == yamlv3.AliasNode {
-			remaining--
-			if remaining < 0 || seen[n] || ctx.Err() != nil {
+		for seen := map[*yamlv3.Node]bool{}; n != nil && n.Kind == yamlv3.AliasNode; n = n.Alias {
+			if remaining--; remaining < 0 || seen[n] || ctx.Err() != nil {
 				return nil
 			}
 			seen[n] = true
-			n = n.Alias
 		}
 		return n
 	}
 	var selectField func(*yamlv3.Node, string, int) (*yamlv3.Node, bool)
 	selectField = func(n *yamlv3.Node, name string, depth int) (*yamlv3.Node, bool) {
-		remaining--
-		if n == nil || remaining < 0 || depth > 256 || ctx.Err() != nil || active[n] {
+		if remaining--; n == nil || remaining < 0 || depth > 256 || ctx.Err() != nil || active[n] {
 			return nil, false
 		}
 		active[n] = true
@@ -107,99 +84,62 @@ func selectedFields(ctx context.Context, root *yamlv3.Node, names []string) map[
 		var found, merge *yamlv3.Node
 		merges := 0
 		for i := 0; i+1 < len(n.Content); i += 2 {
-			remaining--
-			if remaining < 0 || ctx.Err() != nil {
+			if remaining--; remaining < 0 || ctx.Err() != nil {
 				return nil, false
 			}
 			if isMergeKey(n.Content[i]) {
-				merge = n.Content[i+1]
-				merges++
+				merge, merges = n.Content[i+1], merges+1
 				continue
 			}
-			key := resolve(n.Content[i])
-			if key == nil {
+			if decoded, err := strictScalar(resolve(n.Content[i])); err != nil {
 				return nil, false
-			}
-			decoded, err := strictScalar(key)
-			keyName, ok := decoded.(string)
-			if err != nil || !ok {
+			} else if keyName, ok := decoded.(string); !ok || (keyName == name && found != nil) {
 				return nil, false
-			}
-			if keyName == name {
-				if found != nil {
-					return nil, false
-				}
+			} else if keyName == name {
 				found = n.Content[i+1]
 			}
 		}
-		if found != nil {
+		if found != nil || merges == 0 {
 			return found, true
 		}
-		if merges == 0 {
-			return nil, true
-		}
-		if merges != 1 {
-			return nil, false
-		}
-		merge = resolve(merge)
-		if merge == nil {
+		if merge = resolve(merge); merges != 1 || merge == nil {
 			return nil, false
 		}
 		if merge.Kind != yamlv3.SequenceNode {
 			return selectField(merge, name, depth+1)
 		}
-		for _, child := range merge.Content {
-			value, ok := selectField(child, name, depth+1)
-			if !ok || value != nil {
-				return value, ok
+		for _, c := range merge.Content {
+			if v, ok := selectField(c, name, depth+1); !ok || v != nil {
+				return v, ok
 			}
 		}
 		return nil, true
 	}
-	scalar := func(name string) string {
-		n, ok := selectField(root, name, 0)
-		if !ok {
-			return ""
-		}
-		n = resolve(n)
-		value, err := strictScalar(n)
-		if err != nil {
-			return ""
-		}
-		text, _ := value.(string)
-		return text
-	}
-	result := map[string]string{}
+	out := map[string]string{}
 	for _, name := range names {
-		if value := scalar(name); value != "" {
-			result[name] = value
+		if n, ok := selectField(root, name, 0); ok {
+			if v, err := strictScalar(resolve(n)); err == nil {
+				if text, _ := v.(string); text != "" {
+					out[name] = text
+				}
+			}
 		}
 	}
-	return result
+	return out
 }
-
-// A failed parse exposes no partial yaml.v3 tree. One bounded wrapper parse
-// supplies null placeholders for aliases, preserving original definitions and
-// their order. Only selected root fields are queried; recovered values are never admitted.
 func recoverFields(ctx context.Context, raw string, syntax yamlview.Node) *yamlv3.Node {
-	names := []string{}
-	seen := map[string]bool{}
-	nodes := 3 // document, wrapper sequence and placeholder sequence
+	var names []string
+	seen, nodes := map[string]bool{}, 3
 	var collect func(yamlview.Node, int) bool
 	collect = func(n yamlview.Node, depth int) bool {
-		nodes++
-		if nodes > maxProjectionNodes || depth+2 > 256 || ctx.Err() != nil {
+		if nodes++; nodes > maxProjectionNodes || depth+2 > 256 || ctx.Err() != nil {
 			return false
 		}
 		if n.Kind() == yamlview.Alias {
-			name := strings.TrimPrefix(n.Raw(), "*")
-			if name == "" || name == n.Raw() {
+			if name, ok := strings.CutPrefix(n.Raw(), "*"); !ok || name == "" {
 				return false
-			}
-			if !seen[name] {
-				seen[name] = true
-				names = append(names, name)
-				nodes++
+			} else if !seen[name] {
+				seen[name], names, nodes = true, append(names, name), nodes+1
 			}
 		}
 		for _, m := range n.Members() {
@@ -207,8 +147,8 @@ func recoverFields(ctx context.Context, raw string, syntax yamlview.Node) *yamlv
 				return false
 			}
 		}
-		for _, child := range n.Elements() {
-			if !collect(child, depth+1) {
+		for _, c := range n.Elements() {
+			if !collect(c, depth+1) {
 				return false
 			}
 		}
@@ -219,76 +159,60 @@ func recoverFields(ctx context.Context, raw string, syntax yamlview.Node) *yamlv
 	}
 	var header, body strings.Builder
 	started, marker, ended := false, false, false
-	for rest := raw; rest != ""; {
+	for _, line := range strings.SplitAfter(raw, "\n") {
+		if line == "" {
+			continue
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
-		end := strings.IndexByte(rest, '\n')
-		if end < 0 {
-			end = len(rest) - 1
-		}
-		line := rest[:end+1]
-		rest = rest[end+1:]
 		trim := strings.TrimSpace(line)
-		if strings.HasPrefix(line, "%") {
+		isMark := func(m string) bool {
+			return strings.HasPrefix(line, m) && (len(line) == 3 || strings.ContainsRune(" \t\r\n", rune(line[3])))
+		}
+		switch {
+		case strings.HasPrefix(line, "%"):
 			if started || marker {
 				return nil
 			}
 			header.WriteString(line)
 			continue
-		}
-		isMarker := func(mark string) bool {
-			return strings.HasPrefix(line, mark) && (len(line) == 3 || strings.ContainsRune(" \t\r\n", rune(line[3])))
-		}
-		if isMarker("---") {
+		case isMark("---"):
 			if started || marker || ended {
 				return nil
 			}
-			marker = true
-			line = strings.TrimLeft(line[3:], " \t")
-			trim = strings.TrimSpace(line)
-		} else if isMarker("...") {
-			tail := strings.TrimSpace(line[3:])
-			if tail != "" && !strings.HasPrefix(tail, "#") {
+			marker, line, trim = true, strings.TrimLeft(line[3:], " \t"), strings.TrimSpace(strings.TrimLeft(line[3:], " \t"))
+		case isMark("..."):
+			if tail := strings.TrimSpace(line[3:]); tail != "" && !strings.HasPrefix(tail, "#") {
 				return nil
 			}
 			ended = true
 			continue
 		}
-		content := trim != "" && !strings.HasPrefix(trim, "#")
-		if ended {
+		if content := trim != "" && !strings.HasPrefix(trim, "#"); ended {
 			if content {
 				return nil
 			}
 			continue
+		} else {
+			started = started || content
 		}
-		started = started || content
-		body.WriteString("  ")
-		body.WriteString(line)
-		if body.Len()+header.Len() > 5*1024*1024 {
+		if body.WriteString("  " + line); body.Len()+header.Len() > 5*1024*1024 {
 			return nil
 		}
 	}
 	var text strings.Builder
-	text.WriteString(header.String())
-	text.WriteString("---\n-\n")
+	text.WriteString(header.String() + "---\n-\n")
 	for _, name := range names {
-		text.WriteString("  - &")
-		text.WriteString(name)
-		text.WriteString(" null\n")
+		text.WriteString("  - &" + name + " null\n")
 	}
-	text.WriteString("-\n")
-	text.WriteString(body.String())
-	if text.Len() > 5*1024*1024 || ctx.Err() != nil {
-		return nil
-	}
+	text.WriteString("-\n" + body.String())
 	var recovered yamlv3.Node
-	if yamlv3.Unmarshal([]byte(text.String()), &recovered) != nil || ctx.Err() != nil || len(recovered.Content) != 1 {
+	if text.Len() > 5*1024*1024 || ctx.Err() != nil || yamlv3.Unmarshal([]byte(text.String()), &recovered) != nil || ctx.Err() != nil || len(recovered.Content) != 1 {
 		return nil
 	}
-	wrapper := recovered.Content[0]
-	if wrapper.Kind != yamlv3.SequenceNode || len(wrapper.Content) != 2 {
-		return nil
+	if w := recovered.Content[0]; w.Kind == yamlv3.SequenceNode && len(w.Content) == 2 {
+		return w.Content[1]
 	}
-	return wrapper.Content[1]
+	return nil
 }

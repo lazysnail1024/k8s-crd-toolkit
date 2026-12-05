@@ -7,15 +7,11 @@ import (
 	"strings"
 )
 
-// macOS ps reports this process's current resident set in KiB, not peak RSS.
 func rss() int64 {
-	b, e := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(os.Getpid())).Output()
-	if e != nil {
-		return -1
+	if b, e := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(os.Getpid())).Output(); e == nil {
+		if n, e := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64); e == nil {
+			return n * 1024
+		}
 	}
-	n, e := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-	if e != nil {
-		return -1
-	}
-	return n * 1024
+	return -1
 }

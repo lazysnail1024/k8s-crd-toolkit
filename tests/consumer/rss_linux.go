@@ -13,8 +13,7 @@ func rss() int64 {
 	}
 	for _, line := range strings.Split(string(b), "\n") {
 		if strings.HasPrefix(line, "VmRSS:") {
-			f := strings.Fields(line)
-			n, _ := strconv.ParseInt(f[1], 10, 64)
+			n, _ := strconv.ParseInt(strings.Fields(line)[1], 10, 64)
 			return n * 1024
 		}
 	}

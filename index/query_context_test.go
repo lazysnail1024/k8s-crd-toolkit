@@ -16,37 +16,38 @@ type queryWaitContext struct {
 	once    sync.Once
 }
 
-func (ctx *queryWaitContext) Err() error {
-	err := ctx.Context.Err()
-	ctx.once.Do(func() { close(ctx.checked) })
+func (c *queryWaitContext) Err() error {
+	err := c.Context.Err()
+	c.once.Do(func() { close(c.checked) })
 	return err
 }
-
-// The public consumer covers outputs, budgets and mutations. This small
-// lock-boundary test proves cancellation while the provider lock stays held.
-func TestSymbolQueryCanceledWhileWaitingForLock(t *testing.T) {
-	i, err := New(Limits{Files: 4, Symbols: 4, References: 4, Bytes: 4096})
-	if err != nil {
-		t.Fatal(err)
+func mustIdx[T any](v T, err error) func(*testing.T) T {
+	return func(t *testing.T) T {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
 	}
+}
+func TestSymbolQueryCanceledWhileWaitingForLock(t *testing.T) {
+	i := mustIdx(New(Limits{Files: 4, Symbols: 4, References: 4, Bytes: 4096}))(t)
 	base, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ctx := &queryWaitContext{Context: base, checked: make(chan struct{})}
+	ctx, done := &queryWaitContext{Context: base, checked: make(chan struct{})}, make(chan error, 1)
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	done := make(chan error, 1)
 	go func() {
-		result, err := i.SymbolsWithPrefixContext(ctx, "scope", "", "", 1, 1)
-		if result.Complete || result.Items != nil || result.Work != 0 {
+		if res, err := i.SymbolsWithPrefixContext(ctx, "scope", "", "", 1, 1); res.Complete || res.Items != nil || res.Work != 0 {
 			done <- errors.New("waiting query returned completed work")
-			return
+		} else {
+			done <- err
 		}
-		done <- err
 	}()
 	select {
 	case <-ctx.checked:
 	case <-time.After(time.Second):
-		t.Fatal("query never reached its cancellation boundary")
+		t.Fatal("query never reached cancellation boundary")
 	}
 	cancel()
 	select {
@@ -55,59 +56,40 @@ func TestSymbolQueryCanceledWhileWaitingForLock(t *testing.T) {
 			t.Fatalf("waiting query: %v", err)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("cancellation waited for the provider lock")
+		t.Fatal("cancellation waited for lock")
 	}
 }
-
 func TestSymbolQueryBatchDoesNotDrainWholeScope(t *testing.T) {
-	i, err := New(Limits{Files: 1, Symbols: 1024, References: 1, Bytes: 1 << 20})
-	if err != nil {
-		t.Fatal(err)
+	i, syms := mustIdx(New(Limits{Files: 1, Symbols: 1024, References: 1, Bytes: 1 << 20}))(t), make([]Symbol, 1024)
+	for n := range syms {
+		sp := source.Span{Start: n, End: n + 1}
+		syms[n] = Symbol{ID: SymbolID(string(rune(n + 1))), Key: "key", Span: sp, Selection: sp}
 	}
-	facts := Facts{}
-	for n := 0; n < 1024; n++ {
-		facts.Symbols = append(facts.Symbols, Symbol{ID: SymbolID(string(rune(n + 1))), Key: "key", Span: source.Span{Start: n, End: n + 1}, Selection: source.Span{Start: n, End: n + 1}})
-	}
-	ticket, err := i.Begin("file:///symbols", "scope", 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := i.Commit(ticket, facts); err != nil {
-		t.Fatal(err)
-	}
-	state := i.scopes["scope"]
-	cursor := symbolCursor{member: state.first, symbol: -1}
-	items, work, err := i.symbolBatch(context.Background(), "scope", state.generation, &cursor, 1025, nil)
-	if err != nil || work != 128 || len(items) != 127 || cursor.member == nil {
-		t.Fatalf("batch drained too much: work=%d items=%d remaining=%v err=%v", work, len(items), cursor.member != nil, err)
+	mustIdx(i.Commit(mustIdx(i.Begin("file:///symbols", "scope", 1))(t), Facts{Symbols: syms}))(t)
+	st := i.scopes["scope"]
+	cur := symbolCursor{member: st.first, symbol: -1}
+	if items, work, err := i.symbolBatch(context.Background(), "scope", st.generation, &cur, 1025, nil); err != nil || work != 128 || len(items) != 127 || cur.member == nil {
+		t.Fatalf("batch drained too much: work=%d items=%d remaining=%v err=%v", work, len(items), cur.member != nil, err)
 	}
 	if !i.mu.TryLock() {
-		t.Fatal("query batch kept the provider lock")
+		t.Fatal("query batch kept lock")
 	}
 	i.mu.Unlock()
 }
-
 func TestSymbolQueryGenerationCannotWrap(t *testing.T) {
-	i, err := New(Limits{Files: 1, Symbols: 1, References: 1, Bytes: 4096})
-	if err != nil {
-		t.Fatal(err)
-	}
+	i := mustIdx(New(Limits{Files: 1, Symbols: 1, References: 1, Bytes: 4096}))(t)
 	i.generation = ^uint64(0) - 1
-	ticket, err := i.Begin("file:///last", "scope", 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	ticket := mustIdx(i.Begin("file:///last", "scope", 1))(t)
 	if _, err := i.Commit(ticket, Facts{}); err == nil {
-		t.Fatal("commit reused a mutation generation after exhaustion")
+		t.Fatal("commit reused exhausted generation")
 	}
 	if _, err := i.Remove("file:///last"); err == nil {
-		t.Fatal("remove reused a mutation generation after exhaustion")
+		t.Fatal("remove reused exhausted generation")
 	}
 	if _, err := i.Begin("file:///last", "moved", 2); err == nil {
-		t.Fatal("scope migration reused a mutation generation after exhaustion")
+		t.Fatal("scope move reused exhausted generation")
 	}
-	result, err := i.SymbolsWithPrefixContext(context.Background(), "scope", "", "", 1, 1)
-	if err != nil || !result.Complete || result.State.Generation != ^uint64(0) || result.State.Pending != 1 || result.Work != 1 || len(result.Items) != 0 {
-		t.Fatalf("rejected mutations changed the last scope generation: %+v %v", result, err)
+	if res, err := i.SymbolsWithPrefixContext(context.Background(), "scope", "", "", 1, 1); err != nil || !res.Complete || res.State.Generation != ^uint64(0) || res.State.Pending != 1 || res.Work != 1 || len(res.Items) != 0 {
+		t.Fatalf("rejected mutations changed generation: %+v %v", res, err)
 	}
 }

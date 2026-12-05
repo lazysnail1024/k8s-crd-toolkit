@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,713 +11,608 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
+	"github.com/lazysnail1024/k8s-crd-toolkit/index"
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"github.com/lazysnail1024/k8s-crd-toolkit/workspace"
 )
 
 var workspaceEvidence = map[string]any{}
 
-func workspaceCases() {
-	documentCases()
-	documentDiscardCases()
-	documentLimitCases()
-	queueCases()
-	queueFairnessCases()
-	queueCoordinationCases()
-	workQueueCases()
-	membershipCases()
-	scannerCases()
-	scannerFailureCases()
-	scannerInteractionCases()
-	scannerLifecycleCases()
-	scannerPromotionCases()
-	workspaceEvidence["platform"] = runtime.GOOS + "/" + runtime.GOARCH
-	check("workspace-evidence-written", json.NewEncoder(os.Stderr).Encode(workspaceEvidence) == nil)
-}
-
-func consumerDocuments(name string, limits workspace.DocumentLimits) *workspace.Documents {
-	documents, err := workspace.NewDocuments(limits)
-	check(name+"-new", err == nil && documents != nil)
-	return documents
-}
-
-func documentCases() {
-	documents := consumerDocuments("documents", workspace.DocumentLimits{Entries: 16, FileBytes: 4096, OpenBytes: 8192})
-	if documents == nil {
-		return
+type (
+	observedScan struct {
+		files                     []string
+		issues, visited, maxBatch int
+		done, complete            bool
+		err                       error
 	}
-	uri := source.URI("file:///document.yaml")
-	diskTicket, err := documents.BeginRead(uri)
-	check("disk-ticket-created", err == nil)
-	opened, err := documents.Open(uri, "name: unsaved\n")
-	check("overlay-opened", err == nil)
-	check("overlay-open-bytes", documents.OpenBytes() == len(opened.Text()))
-	_, err = documents.PublishRead(diskTicket, "name: disk\n")
-	check("disk-result-cannot-overwrite-overlay", errors.Is(err, workspace.ErrStale))
-	_, err = documents.BeginRead(uri)
-	check("overlay-prevents-disk-read", errors.Is(err, workspace.ErrOverlay))
-	documents.Invalidate(uri)
-	current, found := documents.Snapshot(uri)
-	check("disk-event-keeps-overlay", found && current.Text() == "name: unsaved\n" && current.Revision() == opened.Revision())
-	changed, err := documents.Change(uri, opened.Revision(), []source.Change{{Range: source.Span{Start: 6, End: 13}, Text: "edited"}})
-	check("overlay-versioned-change", err == nil && changed.Text() == "name: edited\n" && changed.Revision() > opened.Revision())
-	check("overlay-change-replaces-byte-charge", documents.OpenBytes() == len(changed.Text()))
-	_, err = documents.Change(uri, opened.Revision(), []source.Change{{Range: source.Span{}, Text: "stale"}})
-	check("old-overlay-revision-rejected", errors.Is(err, workspace.ErrStale))
-	_, err = documents.Change(uri, changed.Revision(), []source.Change{{Range: source.Span{Start: 0, End: 1}, Text: "x"}, {Range: source.Span{Start: 100, End: 101}, Text: "y"}})
-	current, found = documents.Snapshot(uri)
-	check("invalid-overlay-batch-atomic", err != nil && found && current.Text() == "name: edited\n" && current.Revision() == changed.Revision())
-	check("rejected-overlay-change-keeps-byte-charge", documents.OpenBytes() == len(changed.Text()))
-	check("overlay-close", documents.Close(uri))
-	check("overlay-close-releases-byte-charge", documents.OpenBytes() == 0)
-	_, found = documents.Snapshot(uri)
-	check("close-does-not-restore-cached-disk", !found)
-	old, err := documents.BeginRead(uri)
-	check("closed-document-new-read", err == nil)
-	newer, err := documents.BeginRead(uri)
-	check("replacement-read-ticket", err == nil)
-	_, err = documents.PublishRead(old, "obsolete")
-	check("superseded-read-rejected", errors.Is(err, workspace.ErrStale))
-	disk, err := documents.PublishRead(newer, "name: current-disk\n")
-	check("latest-disk-read-published", err == nil && disk.Text() == "name: current-disk\n" && disk.Revision() > changed.Revision())
-	_, found = documents.Snapshot(uri)
-	check("closed-disk-text-not-retained", !found)
-	check("disk-read-does-not-charge-open-bytes", documents.OpenBytes() == 0)
-	_, err = documents.PublishRead(newer, "replayed")
-	check("read-ticket-cannot-replay", errors.Is(err, workspace.ErrStale))
-	beforeEvent, err := documents.BeginRead(uri)
-	check("read-before-event", err == nil)
-	documents.Invalidate(uri)
-	_, err = documents.PublishRead(beforeEvent, "stale-event-result")
-	check("disk-event-invalidates-ticket", errors.Is(err, workspace.ErrStale))
-	beforeReopen, err := documents.BeginRead(uri)
-	check("read-before-reopen", err == nil)
-	_, err = documents.Open(uri, "new lifetime")
-	check("overlay-reopen", err == nil)
-	documents.Close(uri)
-	_, err = documents.PublishRead(beforeReopen, "old lifetime")
-	check("reopened-document-rejects-old-ticket", errors.Is(err, workspace.ErrStale))
-	other := consumerDocuments("other-documents", workspace.DocumentLimits{Entries: 4, FileBytes: 4096, OpenBytes: 8192})
-	if other == nil {
-		return
+	cancelAfterChecks struct {
+		context.Context
+		cancel    context.CancelFunc
+		remaining int
 	}
-	foreign, err := documents.BeginRead("file:///same.yaml")
-	check("foreign-ticket-created", err == nil)
-	_, err = other.BeginRead("file:///same.yaml")
-	check("foreign-ticket-target-created", err == nil)
-	_, err = other.PublishRead(foreign, "wrong store")
-	check("cross-document-store-ticket-rejected", errors.Is(err, workspace.ErrStale))
-	_, err = documents.Open("file:///invalid-utf8.yaml", "\xff")
-	check("invalid-overlay-utf8-rejected", err != nil)
-	_, err = documents.Open("", "empty uri")
-	check("empty-document-uri-rejected", err != nil)
-}
-
-func documentDiscardCases() {
-	documents := consumerDocuments("discard-reads", workspace.DocumentLimits{Entries: 1, FileBytes: 4096, OpenBytes: 4096})
-	if documents == nil {
-		return
-	}
-	uri := source.URI("file:///discard.yaml")
-	old, firstErr := documents.BeginRead(uri)
-	newer, secondErr := documents.BeginRead(uri)
-	discarded := documents.DiscardRead(old)
-	current, err := documents.PublishRead(newer, "newest disk text")
-	check("cancelled-old-read-keeps-new-ticket", firstErr == nil && secondErr == nil && !discarded && err == nil && current.Text() == "newest disk text")
-	check("consumed-read-discard-is-noop", !documents.DiscardRead(newer))
-
-	own, err := documents.BeginRead(uri)
-	check("self-cancel-read-created", err == nil)
-	_, err = documents.BeginRead("file:///next.yaml")
-	check("outstanding-read-uses-entry", errors.Is(err, workspace.ErrLimit))
-	check("own-read-discarded", documents.DiscardRead(own))
-	next, err := documents.BeginRead("file:///next.yaml")
-	check("self-cancel-releases-entry", err == nil)
-	check("self-cancel-followup-cleanup", documents.DiscardRead(next))
-	recreated, err := documents.BeginRead(uri)
-	check("same-uri-after-discard-created", err == nil)
-	discarded = documents.DiscardRead(own)
-	current, err = documents.PublishRead(recreated, "after cancellation")
-	check("repeated-discard-cannot-cancel-recreated-read", !discarded && err == nil && current.Text() == "after cancellation")
-
-	beforeOpen, err := documents.BeginRead(uri)
-	check("read-before-overlay-discard", err == nil)
-	opened, err := documents.Open(uri, "unsaved overlay")
-	check("overlay-before-discard-created", err == nil)
-	discarded = documents.DiscardRead(beforeOpen)
-	current, found := documents.Snapshot(uri)
-	check("discard-keeps-authoritative-overlay", !discarded && found && current.Text() == opened.Text() && current.Revision() == opened.Revision())
-	check("zero-read-discard-is-noop", !documents.DiscardRead(workspace.ReadTicket{}))
-	check("discard-overlay-closed", documents.Close(uri))
-
-	first := consumerDocuments("discard-first-store", workspace.DocumentLimits{Entries: 1, FileBytes: 4096, OpenBytes: 4096})
-	second := consumerDocuments("discard-second-store", workspace.DocumentLimits{Entries: 1, FileBytes: 4096, OpenBytes: 4096})
-	if first == nil || second == nil {
-		return
-	}
-	foreign, firstErr := first.BeginRead(uri)
-	local, secondErr := second.BeginRead(uri)
-	discarded = second.DiscardRead(foreign)
-	current, err = second.PublishRead(local, "local result")
-	check("cross-store-discard-cannot-cancel-local-read", firstErr == nil && secondErr == nil && !discarded && err == nil && current.Text() == "local result")
-	current, err = first.PublishRead(foreign, "foreign result")
-	check("cross-store-discard-keeps-source-read", err == nil && current.Text() == "foreign result")
-	documentReadFailureCases(documents)
-}
-
-func documentReadFailureCases(documents *workspace.Documents) {
-	root := fixtureDirectory("discard-failures")
-	if root == "" {
-		return
-	}
-	defer os.RemoveAll(root)
-	reads := 0
-	_, err := readForConsumer(context.Background(), documents, "file:missing", filepath.Join(root, "missing"), 4096, &reads)
-	check("consumer-read-error-reported", os.IsNotExist(err))
-	next, err := documents.BeginRead("file:after-error")
-	check("consumer-read-error-releases-own-ticket", err == nil && documents.DiscardRead(next))
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err = readForConsumer(cancelled, documents, "file:cancelled", filepath.Join(root, "missing"), 4096, &reads)
-	check("consumer-read-cancellation-reported", errors.Is(err, context.Canceled))
-	next, err = documents.BeginRead("file:after-cancel")
-	check("consumer-cancellation-releases-own-ticket", err == nil && documents.DiscardRead(next))
-	check("bounded-read-fixture-created", writeFixture(root, "large", strings.Repeat("x", 4097)) == nil)
-	_, err = readForConsumer(context.Background(), documents, "file:oversized", filepath.Join(root, "large"), 4096, &reads)
-	check("consumer-read-bounded-before-publish", errors.Is(err, workspace.ErrLimit))
-	next, err = documents.BeginRead("file:after-limit")
-	check("bounded-read-failure-releases-own-ticket", err == nil && documents.DiscardRead(next))
-}
-
-func documentLimitCases() {
-	_, err := workspace.NewDocuments(workspace.DocumentLimits{})
-	check("zero-document-limits-rejected", err != nil)
-	documents := consumerDocuments("document-limit", workspace.DocumentLimits{Entries: 4, FileBytes: 16, OpenBytes: 20})
-	if documents == nil {
-		return
-	}
-	first, err := documents.Open("file:///first", "abcdefghijklmnop")
-	check("document-file-byte-boundary", err == nil)
-	_, err = documents.Open("file:///second", "1234")
-	check("document-open-byte-boundary", err == nil)
-	_, err = documents.Open("file:///third", "x")
-	check("document-open-byte-limit", errors.Is(err, workspace.ErrLimit))
-	check("rejected-open-does-not-charge-bytes", documents.OpenBytes() == 20)
-	_, err = documents.Change("file:///first", first.Revision(), []source.Change{{Range: source.Span{Start: 16, End: 16}, Text: "q"}})
-	current, found := documents.Snapshot("file:///first")
-	check("document-file-limit-atomic", errors.Is(err, workspace.ErrLimit) && found && current.Text() == first.Text() && current.Revision() == first.Revision())
-	check("document-limit-release", documents.Close("file:///second"))
-	check("closing-one-buffer-keeps-other-charge", documents.OpenBytes() == 16)
-	_, err = documents.Open("file:///third", "x")
-	check("document-limit-recovers", err == nil)
-	check("recovered-open-charged-once", documents.OpenBytes() == 17)
-	ticket, err := documents.BeginRead("file:///oversized")
-	check("oversized-read-ticket", err == nil)
-	_, err = documents.PublishRead(ticket, strings.Repeat("x", 17))
-	check("disk-read-byte-limit", errors.Is(err, workspace.ErrLimit))
-	entries := consumerDocuments("document-entry-limit", workspace.DocumentLimits{Entries: 1, FileBytes: 16, OpenBytes: 32})
-	if entries == nil {
-		return
-	}
-	_, err = entries.Open("file:///one", "a")
-	check("document-entry-limit-first", err == nil)
-	_, err = entries.Open("file:///two", "b")
-	check("document-entry-limit-explicit", errors.Is(err, workspace.ErrLimit))
-}
-
-func queueCases() {
-	_, err := workspace.NewQueue(0)
-	check("zero-queue-capacity-rejected", err != nil)
-	queue, err := workspace.NewQueue(2)
-	check("queue-created", err == nil)
-	if err != nil {
-		return
-	}
-	err = queue.Put(workspace.Job{URI: "file:///current", Priority: workspace.Background})
-	check("queue-background-added", err == nil)
-	err = queue.Put(workspace.Job{URI: "file:///other", Priority: workspace.Related})
-	check("queue-related-added", err == nil)
-	err = queue.Put(workspace.Job{URI: "file:///current", Priority: workspace.Current})
-	check("queue-promotion-at-capacity", err == nil && queue.Len() == 2)
-	err = queue.Put(workspace.Job{URI: "file:///current", Priority: workspace.Background})
-	check("queue-coalesces-uri", err == nil && queue.Len() == 2)
-	err = queue.Put(workspace.Job{URI: "file:///current", Priority: workspace.Current})
-	check("queue-repeated-notification-is-idempotent", err == nil && queue.Len() == 2)
-	err = queue.Put(workspace.Job{URI: "file:///overflow", Priority: workspace.Background})
-	check("queue-full-explicit", errors.Is(err, workspace.ErrLimit) && queue.Len() == 2)
-	job, found := queue.Pop()
-	check("queue-current-priority-preserved", found && job.URI == "file:///current" && job.Priority == workspace.Current)
-	queue.Remove("file:///other")
-	_, found = queue.Pop()
-	check("queue-remove-clears-pending", !found && queue.Len() == 0)
-	err = queue.Put(workspace.Job{URI: "", Priority: workspace.Current})
-	check("queue-rejects-empty-uri", err != nil)
-	err = queue.Put(workspace.Job{URI: "file:///invalid", Priority: workspace.Priority(3)})
-	check("queue-rejects-invalid-priority", err != nil)
-}
-
-func queueFairnessCases() {
-	queue, err := workspace.NewQueue(3)
-	check("fair-queue-created", err == nil)
-	if err != nil {
-		return
-	}
-	jobs := []workspace.Job{
-		{URI: "file:///current", Priority: workspace.Current},
-		{URI: "file:///related", Priority: workspace.Related},
-		{URI: "file:///background", Priority: workspace.Background},
-	}
-	for _, job := range jobs {
-		check("fair-queue-input-"+string(job.URI), queue.Put(job) == nil)
-	}
-	counts := map[workspace.Priority]int{}
-	valid := true
-	for n := 0; n < 26; n++ {
-		job, found := queue.Pop()
-		if !found {
-			valid = false
-			break
-		}
-		counts[job.Priority]++
-		valid = queue.Put(job) == nil && valid
-	}
-	check("background-progress-under-continuous-edits", valid && counts[workspace.Background] >= 2)
-	check("related-progress-under-continuous-edits", valid && counts[workspace.Related] >= 8)
-	check("current-work-retains-majority", valid && counts[workspace.Current] >= 16)
-	workspaceEvidence["queueServiceCounts"] = map[string]int{"current": counts[workspace.Current], "related": counts[workspace.Related], "background": counts[workspace.Background]}
-}
-
-func fixtureDirectory(name string) string {
-	root, err := os.MkdirTemp("", "toolkit-"+name+"-")
-	check(name+"-fixture-directory", err == nil)
-	return root
-}
-
-func writeFixture(root, relative, text string) error {
-	path := filepath.Join(root, filepath.FromSlash(relative))
-	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-		return err
-	}
-	return os.WriteFile(path, []byte(text), 0600)
-}
-
-func yamlScanner(root string, maxDirectories int) (*workspace.Scanner, error) {
-	return workspace.NewScanner([]string{root}, workspace.ScanOptions{Extensions: []string{".yaml", ".yml"}, ExcludeDirs: []string{"vendor", ".git"}, MaxDirectories: maxDirectories})
-}
-
-type observedScan struct {
-	files    []string
-	issues   int
-	visited  int
-	maxBatch int
-	done     bool
-	complete bool
-	err      error
-}
-
-func drainScanner(scanner *workspace.Scanner, maxWork int) observedScan {
-	observed := observedScan{}
-	for n := 0; n < 20000; n++ {
-		batch, err := scanner.Next(context.Background(), maxWork)
-		observed.files = append(observed.files, batch.Files...)
-		observed.issues += len(batch.Issues)
-		observed.visited += batch.Visited
-		observed.maxBatch = max(observed.maxBatch, batch.Visited)
-		if err != nil || batch.Done {
-			observed.done, observed.complete, observed.err = batch.Done, batch.Complete, err
-			return observed
-		}
-	}
-	observed.err = fmt.Errorf("scanner did not finish after 20000 bounded batches")
-	return observed
-}
-
-func scannerCases() {
-	root := fixtureDirectory("scanner")
-	if root == "" {
-		return
-	}
-	defer os.RemoveAll(root)
-	fixtures := map[string]string{
-		"a.yaml": "name: a\n", "repo/one.yml": "name: one\n", "repo/two.yaml": "name: two\n",
-		"readme.txt": "ordinary", "repo/binary.bin": "ordinary", "vendor/hidden.yaml": "ignored: true\n", ".git/hidden.yaml": "ignored: true\n",
-	}
-	for name, text := range fixtures {
-		check("scanner-fixture-"+name, writeFixture(root, name, text) == nil)
-	}
-	scanner, err := yamlScanner(root, 32)
-	check("scanner-created-without-traversal", err == nil)
-	if err != nil {
-		return
-	}
-	defer scanner.Close()
-	check("scanner-late-fixture", writeFixture(root, "late.yaml", "name: late\n") == nil)
-	_, err = scanner.Next(context.Background(), 0)
-	check("scanner-zero-work-rejected", err != nil)
-	_, err = scanner.Next(context.Background(), 4097)
-	check("scanner-excess-work-rejected", err != nil)
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-	batch, err := scanner.Next(cancelled, 1)
-	check("scanner-cancel-not-complete", errors.Is(err, context.Canceled) && !batch.Done && !batch.Complete)
-	observed := drainScanner(scanner, 1)
-	want := []string{filepath.Join(root, "a.yaml"), filepath.Join(root, "late.yaml"), filepath.Join(root, "repo", "one.yml"), filepath.Join(root, "repo", "two.yaml")}
-	sort.Strings(want)
-	sort.Strings(observed.files)
-	check("scanner-resumes-to-complete", observed.err == nil && observed.done && observed.complete && observed.issues == 0)
-	check("scanner-candidates-exact-once", reflect.DeepEqual(observed.files, want))
-	check("scanner-bounded-work", observed.maxBatch <= 1 && observed.visited > len(want))
-	workspaceEvidence["smallScan"] = map[string]any{"visited": observed.visited, "files": len(observed.files), "maxBatchVisited": observed.maxBatch}
-	scannerGenericPolicyCase(root)
-	scannerSymlinkCase(root)
-}
-
-func scannerGenericPolicyCase(root string) {
-	scanner, err := workspace.NewScanner([]string{root}, workspace.ScanOptions{MaxDirectories: 32})
-	check("generic-scanner-created", err == nil)
-	if err != nil {
-		return
-	}
-	defer scanner.Close()
-	observed := drainScanner(scanner, 8)
-	check("scanner-no-hidden-yaml-or-directory-policy", observed.err == nil && observed.complete && len(observed.files) == 8)
-	_, err = workspace.NewScanner([]string{root}, workspace.ScanOptions{Extensions: []string{"yaml"}, MaxDirectories: 32})
-	check("scanner-invalid-extension-rejected", err != nil)
-	_, err = workspace.NewScanner([]string{root}, workspace.ScanOptions{ExcludeDirs: []string{"../escape"}, MaxDirectories: 32})
-	check("scanner-invalid-exclude-rejected", err != nil)
-	_, err = workspace.NewScanner([]string{root}, workspace.ScanOptions{})
-	check("scanner-invalid-directory-limit-rejected", err != nil)
-	_, err = workspace.NewScanner([]string{""}, workspace.ScanOptions{MaxDirectories: 1})
-	check("scanner-empty-root-rejected", err != nil)
-}
-
-func scannerSymlinkCase(root string) {
-	linkFile := filepath.Join(root, "linked.yaml")
-	linkDir := filepath.Join(root, "linked-dir")
-	fileErr := os.Symlink(filepath.Join(root, "a.yaml"), linkFile)
-	dirErr := os.Symlink(filepath.Join(root, "repo"), linkDir)
-	if fileErr != nil || dirErr != nil {
-		workspaceEvidence["symlinkCoverage"] = map[string]any{"status": "unavailable", "fileError": fmt.Sprint(fileErr), "directoryError": fmt.Sprint(dirErr)}
-		check("symlink-fixture-or-windows-restriction", runtime.GOOS == "windows")
-		return
-	}
-	scanner, err := yamlScanner(root, 32)
-	check("symlink-scanner-created", err == nil)
-	if err != nil {
-		return
-	}
-	defer scanner.Close()
-	observed := drainScanner(scanner, 8)
-	linked := false
-	for _, file := range observed.files {
-		linked = linked || file == linkFile || strings.HasPrefix(file, linkDir+string(filepath.Separator))
-	}
-	check("symlinks-not-candidates-or-traversed", observed.err == nil && observed.done && observed.complete && !linked && len(observed.files) == 4)
-	linkedRoot, err := yamlScanner(linkDir, 32)
-	check("symlink-root-created-without-io", err == nil)
-	if err != nil {
-		return
-	}
-	defer linkedRoot.Close()
-	linkedResult := drainScanner(linkedRoot, 8)
-	check("symlink-root-explicitly-incomplete", linkedResult.err == nil && linkedResult.done && !linkedResult.complete && linkedResult.issues > 0 && len(linkedResult.files) == 0)
-	workspaceEvidence["symlinkCoverage"] = map[string]any{"status": "executed", "candidates": len(observed.files)}
-}
-
-func scannerFailureCases() {
-	root := fixtureDirectory("scanner-failures")
-	if root == "" {
-		return
-	}
-	defer os.RemoveAll(root)
-	check("limited-root-fixture", writeFixture(root, "included.yaml", "name: included\n") == nil)
-	for n := 0; n < 4; n++ {
-		check(fmt.Sprintf("limited-subdir-%d", n), writeFixture(root, fmt.Sprintf("dir-%d/file.yaml", n), "name: hidden\n") == nil)
-	}
-	scanner, err := yamlScanner(root, 1)
-	check("limited-scanner-created", err == nil)
-	if err != nil {
-		return
-	}
-	observed := drainScanner(scanner, 4)
-	check("directory-limit-not-false-complete", observed.err == nil && observed.done && !observed.complete && observed.issues > 0)
-	check("directory-limit-keeps-independent-files", reflect.DeepEqual(observed.files, []string{filepath.Join(root, "included.yaml")}))
-	check("limited-scanner-closed", scanner.Close() == nil)
-
-	missing, err := yamlScanner(filepath.Join(root, "does-not-exist"), 8)
-	check("missing-root-constructor-does-not-read", err == nil)
-	if err != nil {
-		return
-	}
-	defer missing.Close()
-	observed = drainScanner(missing, 2)
-	check("missing-root-not-false-complete", observed.err == nil && observed.done && !observed.complete && observed.issues > 0)
-	ordinary, err := yamlScanner(root, 16)
-	check("priority-boundary-scanner-created", err == nil)
-	if err != nil {
-		return
-	}
-	defer ordinary.Close()
-	check("priority-cannot-escape-root", ordinary.Prioritize(filepath.Dir(root)) != nil)
-	check("priority-cannot-bypass-exclude", ordinary.Prioritize(filepath.Join(root, "vendor")) != nil)
-	check("scanner-explicit-close", ordinary.Close() == nil)
-	batch, err := ordinary.Next(context.Background(), 1)
-	check("closed-scanner-not-complete", err != nil && !batch.Complete)
-}
-
-func readForConsumer(ctx context.Context, documents *workspace.Documents, uri source.URI, file string, maxBytes int64, reads *int) (source.Snapshot, error) {
-	ticket, err := documents.BeginRead(uri)
-	if errors.Is(err, workspace.ErrOverlay) {
-		if snapshot, found := documents.Snapshot(uri); found {
-			return snapshot, nil
-		}
-		return source.Snapshot{}, fmt.Errorf("overlay disappeared before the consumer read it")
-	}
-	if err != nil {
-		return source.Snapshot{}, err
-	}
-	// Cleanup is scoped to this worker's ticket. A superseding read or overlay
-	// may appear during I/O; an unconditional URI invalidation would revoke it.
-	defer documents.DiscardRead(ticket)
-	if err := ctx.Err(); err != nil {
-		return source.Snapshot{}, err
-	}
-	*reads++
-	text, err := boundedRead(ctx, file, maxBytes)
-	if err != nil {
-		return source.Snapshot{}, err
-	}
-	return documents.PublishRead(ticket, string(text))
-}
-
-func boundedRead(ctx context.Context, path string, maxBytes int64) ([]byte, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	text, readErr := io.ReadAll(io.LimitReader(file, maxBytes+1))
-	closeErr := file.Close()
-	if err := errors.Join(readErr, closeErr, ctx.Err()); err != nil {
-		return nil, err
-	}
-	if int64(len(text)) > maxBytes {
-		return nil, workspace.ErrLimit
-	}
-	return text, nil
-}
-
-func scannerInteractionCases() {
-	root := fixtureDirectory("scanner-interaction")
-	if root == "" {
-		return
-	}
-	defer os.RemoveAll(root)
-	for n := 0; n < 800; n++ {
-		if writeFixture(root, fmt.Sprintf("bulk/%04d.yaml", n), "name: background\n") != nil || writeFixture(root, fmt.Sprintf("bulk/%04d.txt", n), "ordinary") != nil {
-			check("large-fixture-created", false)
-			return
-		}
-	}
-	check("large-fixture-created", true)
-	scanner, err := yamlScanner(root, 16)
-	check("interaction-scanner-created", err == nil)
-	if err != nil {
-		return
-	}
-	defer scanner.Close()
-	var prefixFiles []string
-	prefixVisited := 0
-	prefixMaxBatch := 0
-	for n := 0; n < 32 && (prefixVisited < 512 || len(prefixFiles) == 0); n++ {
-		batch, nextErr := scanner.Next(context.Background(), 64)
-		if nextErr != nil || batch.Done {
-			check("background-scan-started", false)
-			return
-		}
-		prefixFiles = append(prefixFiles, batch.Files...)
-		prefixVisited += batch.Visited
-		prefixMaxBatch = max(prefixMaxBatch, batch.Visited)
-	}
-	prefixInBulk := true
-	for _, file := range prefixFiles {
-		prefixInBulk = prefixInBulk && strings.HasPrefix(file, filepath.Join(root, "bulk")+string(filepath.Separator))
-	}
-	check("background-scan-started", prefixVisited >= 512 && len(prefixFiles) > 0 && prefixInBulk)
-	check("priority-fixture-created", writeFixture(root, "active/current.yaml", "name: disk\n") == nil)
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-	interrupted, cancelErr := scanner.Next(cancelled, 2)
-	check("started-scan-cancel-not-complete", errors.Is(cancelErr, context.Canceled) && !interrupted.Done && !interrupted.Complete)
-	check("current-directory-prioritized", scanner.Prioritize(filepath.Join(root, "active")) == nil)
-	first, err := scanner.Next(context.Background(), 2)
-	activePath := filepath.Join(root, "active", "current.yaml")
-	check("current-directory-served-before-bulk", err == nil && reflect.DeepEqual(first.Files, []string{activePath}) && !first.Done)
-
-	queue, err := workspace.NewQueue(8)
-	check("interaction-queue-created", err == nil)
-	documents := consumerDocuments("interaction-documents", workspace.DocumentLimits{Entries: 4, FileBytes: 4096, OpenBytes: 8192})
-	if err != nil || documents == nil {
-		return
-	}
-	currentURI := source.URI("file:current-document")
-	_, err = documents.Open(currentURI, "name: unsaved\n")
-	check("interaction-overlay-created", err == nil)
-	check("interaction-background-queued", queue.Put(workspace.Job{URI: "file:background", Priority: workspace.Background}) == nil)
-	check("interaction-current-queued", queue.Put(workspace.Job{URI: currentURI, Priority: workspace.Current}) == nil)
-	job, found := queue.Pop()
-	reads := 0
-	text, err := readForConsumer(context.Background(), documents, currentURI, filepath.Join(root, "not-present.yaml"), 4096, &reads)
-	check("current-document-runs-during-discovery", found && job.URI == currentURI && err == nil && text.Text() == "name: unsaved\n" && reads == 0)
-	check("interaction-overlay-closed", documents.Close(currentURI))
-	text, err = readForConsumer(context.Background(), documents, currentURI, activePath, 4096, &reads)
-	check("close-forces-new-disk-read", err == nil && text.Text() == "name: disk\n" && reads == 1)
-	check("interaction-disk-edited", writeFixture(root, "active/current.yaml", "name: new-disk\n") == nil)
-	text, err = readForConsumer(context.Background(), documents, currentURI, activePath, 4096, &reads)
-	check("consumer-cannot-reuse-old-disk-text", err == nil && text.Text() == "name: new-disk\n" && reads == 2)
-	remaining := drainScanner(scanner, 8)
-	allFiles := append(prefixFiles, first.Files...)
-	allFiles = append(allFiles, remaining.files...)
-	seen := map[string]bool{}
-	onlyCandidates := true
-	for _, file := range allFiles {
-		onlyCandidates = onlyCandidates && filepath.Ext(file) == ".yaml" && !seen[file]
-		seen[file] = true
-	}
-	totalVisited := prefixVisited + first.Visited + remaining.visited
-	check("large-scan-progress-preserved", remaining.err == nil && remaining.done && remaining.complete && len(allFiles) == 801 && onlyCandidates)
-	check("ordinary-files-never-become-parse-jobs", totalVisited >= 1600 && len(allFiles) == 801)
-	check("large-scan-work-stays-bounded", prefixMaxBatch <= 64 && first.Visited <= 2 && remaining.maxBatch <= 8)
-	// About 1,608 units cover all entries and directory overhead. The margin
-	// allows discovery of the new directory but excludes replaying the prefix.
-	check("large-scan-does-not-restart-processed-prefix", totalVisited <= 1800)
-	workspaceEvidence["largeScan"] = map[string]any{"candidates": len(allFiles), "ordinaryFiles": 800, "visited": totalVisited, "maxVisited": 1800, "prefixVisited": prefixVisited, "maxBatchVisited": remaining.maxBatch, "diskReads": reads}
-}
-
-type cancelAfterChecks struct {
-	context.Context
-	cancel    context.CancelFunc
-	remaining int
-}
+)
 
 func (c *cancelAfterChecks) Err() error {
-	c.remaining--
-	if c.remaining == 0 {
+	if c.remaining--; c.remaining == 0 {
 		c.cancel()
 	}
 	return c.Context.Err()
 }
-
-func scannerLifecycleCases() {
-	root := fixtureDirectory("scanner-lifecycle")
-	if root == "" {
+func workspaceCases() {
+	for _, fn := range []func(){documentCases, documentDiscardCases, documentLimitCases, queueCases, queueFairnessCases, queueCoordinationCases, workQueueCases, membershipCases, scannerCases, scannerFailureCases, scannerInteractionCases, scannerLifecycleCases, scannerPromotionCases} {
+		fn()
+	}
+	workspaceEvidence["platform"] = runtime.GOOS + "/" + runtime.GOARCH
+	check("workspace-evidence-written", emitErr(workspaceEvidence))
+}
+func consumerDocuments(name string, limits workspace.DocumentLimits) *workspace.Documents {
+	return rec(workspace.NewDocuments(limits))(name + "-new")
+}
+func consumerWorkQueue(ready, out int) *workspace.WorkQueue {
+	return rec(workspace.NewWorkQueue(ready, out))(fmt.Sprintf("workqueue-new-%d-%d", ready, out))
+}
+func j(u source.URI, p workspace.Priority) workspace.Job { return workspace.Job{URI: u, Priority: p} }
+func fixtureDirectory(name string) string {
+	return rec(os.MkdirTemp("", "toolkit-"+name+"-"))(name + "-fixture-directory")
+}
+func writeFixture(root, rel, text string) error {
+	p := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+		return err
+	}
+	return os.WriteFile(p, []byte(text), 0600)
+}
+func makeNoise(root, pattern, text string, n int) bool {
+	ok := true
+	for i := range n {
+		ok = writeFixture(root, fmt.Sprintf(pattern, i), text) == nil && ok
+	}
+	return ok
+}
+func yamlScanner(root string, maxDirs int) (*workspace.Scanner, error) {
+	return workspace.NewScanner([]string{root}, workspace.ScanOptions{Extensions: []string{".yaml", ".yml"}, ExcludeDirs: []string{"vendor", ".git"}, MaxDirectories: maxDirs})
+}
+func drainScanner(s *workspace.Scanner, maxWork int) (obs observedScan) {
+	for range 20000 {
+		b, err := s.Next(context.Background(), maxWork)
+		obs.files, obs.issues, obs.visited, obs.maxBatch = append(obs.files, b.Files...), obs.issues+len(b.Issues), obs.visited+b.Visited, max(obs.maxBatch, b.Visited)
+		if err != nil || b.Done {
+			obs.done, obs.complete, obs.err = b.Done, b.Complete, err
+			return obs
+		}
+	}
+	obs.err = fmt.Errorf("scanner did not finish")
+	return obs
+}
+func readForConsumer(ctx context.Context, d *workspace.Documents, uri source.URI, file string, maxBytes int64, reads *int) (source.Snapshot, error) {
+	t, err := d.BeginRead(uri)
+	if errors.Is(err, workspace.ErrOverlay) {
+		if s, ok := d.Snapshot(uri); ok {
+			return s, nil
+		}
+		return source.Snapshot{}, errors.New("overlay disappeared")
+	}
+	if err != nil {
+		return source.Snapshot{}, err
+	}
+	defer d.DiscardRead(t)
+	if err = ctx.Err(); err != nil {
+		return source.Snapshot{}, err
+	}
+	*reads++
+	f, err := os.Open(file)
+	if err != nil {
+		return source.Snapshot{}, err
+	}
+	text, rErr := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err = errors.Join(rErr, f.Close(), ctx.Err()); err != nil {
+		return source.Snapshot{}, err
+	}
+	if int64(len(text)) > maxBytes {
+		return source.Snapshot{}, workspace.ErrLimit
+	}
+	return d.PublishRead(t, string(text))
+}
+func documentCases() {
+	d, uri := consumerDocuments("documents", workspace.DocumentLimits{Entries: 16, FileBytes: 4096, OpenBytes: 8192}), source.URI("file:///document.yaml")
+	dt, opened := rec(d.BeginRead(uri))("disk-ticket-created"), rec(d.Open(uri, "name: unsaved\n"))("overlay-opened")
+	chk(kv{"overlay-open-bytes", d.OpenBytes() == len(opened.Text())}, kv{"disk-result-cannot-overwrite-overlay", isErr(d.PublishRead(dt, "name: disk\n"))(workspace.ErrStale)}, kv{"overlay-prevents-disk-read", isErr(d.BeginRead(uri))(workspace.ErrOverlay)})
+	d.Invalidate(uri)
+	cur, found := d.Snapshot(uri)
+	changed, err := d.Change(uri, opened.Revision(), []source.Change{{Range: source.Span{Start: 6, End: 13}, Text: "edited"}})
+	chk(kv{"disk-event-keeps-overlay", found && cur.Text() == "name: unsaved\n" && cur.Revision() == opened.Revision()}, kv{"overlay-versioned-change", err == nil && changed.Text() == "name: edited\n" && changed.Revision() > opened.Revision()}, kv{"overlay-change-replaces-byte-charge", d.OpenBytes() == len(changed.Text())}, kv{"old-overlay-revision-rejected", isErr(d.Change(uri, opened.Revision(), []source.Change{{Text: "stale"}}))(workspace.ErrStale)})
+	eBad := snd(d.Change(uri, changed.Revision(), []source.Change{{Range: source.Span{End: 1}, Text: "x"}, {Range: source.Span{Start: 100, End: 101}, Text: "y"}}))
+	cur, found = d.Snapshot(uri)
+	chk(kv{"invalid-overlay-batch-atomic", eBad != nil && found && cur.Text() == "name: edited\n" && cur.Revision() == changed.Revision()}, kv{"rejected-overlay-change-keeps-byte-charge", d.OpenBytes() == len(changed.Text())}, kv{"overlay-close", d.Close(uri)}, kv{"overlay-close-releases-byte-charge", d.OpenBytes() == 0}, kv{"close-does-not-restore-cached-disk", !snd(d.Snapshot(uri))})
+	old, newer := rec(d.BeginRead(uri))("closed-document-new-read"), rec(d.BeginRead(uri))("replacement-read-ticket")
+	check("superseded-read-rejected", isErr(d.PublishRead(old, "obsolete"))(workspace.ErrStale))
+	disk, err := d.PublishRead(newer, "name: current-disk\n")
+	chk(kv{"latest-disk-read-published", err == nil && disk.Text() == "name: current-disk\n" && disk.Revision() > changed.Revision()}, kv{"closed-disk-text-not-retained", !snd(d.Snapshot(uri))}, kv{"disk-read-does-not-charge-open-bytes", d.OpenBytes() == 0}, kv{"read-ticket-cannot-replay", isErr(d.PublishRead(newer, "replayed"))(workspace.ErrStale)})
+	beforeEv := rec(d.BeginRead(uri))("read-before-event")
+	d.Invalidate(uri)
+	beforeRe := rec(d.BeginRead(uri))("read-before-reopen")
+	rec(d.Open(uri, "new lifetime"))("overlay-reopen")
+	d.Close(uri)
+	other := consumerDocuments("other-documents", workspace.DocumentLimits{Entries: 4, FileBytes: 4096, OpenBytes: 8192})
+	foreign := rec(d.BeginRead("file:///same.yaml"))("foreign-ticket-created")
+	rec(other.BeginRead("file:///same.yaml"))("foreign-ticket-target-created")
+	chk(kv{"disk-event-invalidates-ticket", isErr(d.PublishRead(beforeEv, "stale-event-result"))(workspace.ErrStale)}, kv{"reopened-document-rejects-old-ticket", isErr(d.PublishRead(beforeRe, "old lifetime"))(workspace.ErrStale)}, kv{"cross-document-store-ticket-rejected", isErr(other.PublishRead(foreign, "wrong store"))(workspace.ErrStale)}, kv{"invalid-overlay-utf8-rejected", snd(d.Open("file:///invalid-utf8.yaml", "\xff")) != nil}, kv{"empty-document-uri-rejected", snd(d.Open("", "empty uri")) != nil})
+}
+func documentDiscardCases() {
+	lim, uri := workspace.DocumentLimits{Entries: 1, FileBytes: 4096, OpenBytes: 4096}, source.URI("file:///discard.yaml")
+	d := consumerDocuments("discard-reads", lim)
+	old, e1 := d.BeginRead(uri)
+	newer, e2 := d.BeginRead(uri)
+	disc := d.DiscardRead(old)
+	cur, err := d.PublishRead(newer, "newest disk text")
+	chk(kv{"cancelled-old-read-keeps-new-ticket", e1 == nil && e2 == nil && !disc && err == nil && cur.Text() == "newest disk text"}, kv{"consumed-read-discard-is-noop", !d.DiscardRead(newer)})
+	own := rec(d.BeginRead(uri))("self-cancel-read-created")
+	chk(kv{"outstanding-read-uses-entry", isErr(d.BeginRead("file:///next.yaml"))(workspace.ErrLimit)}, kv{"own-read-discarded", d.DiscardRead(own)})
+	next := rec(d.BeginRead("file:///next.yaml"))("self-cancel-releases-entry")
+	check("self-cancel-followup-cleanup", d.DiscardRead(next))
+	recreated := rec(d.BeginRead(uri))("same-uri-after-discard-created")
+	disc = d.DiscardRead(own)
+	cur, err = d.PublishRead(recreated, "after cancellation")
+	beforeOpen, opened := rec(d.BeginRead(uri))("read-before-overlay-discard"), rec(d.Open(uri, "unsaved overlay"))("overlay-before-discard-created")
+	disc2 := d.DiscardRead(beforeOpen)
+	cur2, found := d.Snapshot(uri)
+	chk(kv{"repeated-discard-cannot-cancel-recreated-read", !disc && err == nil && cur.Text() == "after cancellation"}, kv{"discard-keeps-authoritative-overlay", !disc2 && found && cur2.Text() == opened.Text() && cur2.Revision() == opened.Revision()}, kv{"zero-read-discard-is-noop", !d.DiscardRead(workspace.ReadTicket{})}, kv{"discard-overlay-closed", d.Close(uri)})
+	first, second := consumerDocuments("discard-first-store", lim), consumerDocuments("discard-second-store", lim)
+	foreign, ef := first.BeginRead(uri)
+	local, el := second.BeginRead(uri)
+	disc = second.DiscardRead(foreign)
+	c2, eLoc := second.PublishRead(local, "local result")
+	c1, eFor := first.PublishRead(foreign, "foreign result")
+	root, reads := fixtureDirectory("discard-failures"), 0
+	defer os.RemoveAll(root)
+	chk(kv{"cross-store-discard-cannot-cancel-local-read", ef == nil && el == nil && !disc && eLoc == nil && c2.Text() == "local result"}, kv{"cross-store-discard-keeps-source-read", eFor == nil && c1.Text() == "foreign result"}, kv{"bounded-read-fixture-created", writeFixture(root, "large", strings.Repeat("x", 4097)) == nil})
+	for _, tc := range []struct {
+		ctx          context.Context
+		u, f, ec, rc string
+		ok           func(error) bool
+	}{{context.Background(), "file:missing", "missing", "consumer-read-error-reported", "consumer-read-error-releases-own-ticket", os.IsNotExist}, {canceledCtx(), "file:cancelled", "missing", "consumer-read-cancellation-reported", "consumer-cancellation-releases-own-ticket", func(e error) bool { return errors.Is(e, context.Canceled) }}, {context.Background(), "file:oversized", "large", "consumer-read-bounded-before-publish", "bounded-read-failure-releases-own-ticket", func(e error) bool { return errors.Is(e, workspace.ErrLimit) }}} {
+		err := snd(readForConsumer(tc.ctx, d, source.URI(tc.u), filepath.Join(root, tc.f), 4096, &reads))
+		t, te := d.BeginRead(source.URI(tc.u + "-after"))
+		chk(kv{tc.ec, tc.ok(err)}, kv{tc.rc, te == nil && d.DiscardRead(t)})
+	}
+}
+func documentLimitCases() {
+	check("zero-document-limits-rejected", snd(workspace.NewDocuments(workspace.DocumentLimits{})) != nil)
+	d := consumerDocuments("document-limit", workspace.DocumentLimits{Entries: 4, FileBytes: 16, OpenBytes: 20})
+	first := rec(d.Open("file:///first", "abcdefghijklmnop"))("document-file-byte-boundary")
+	rec(d.Open("file:///second", "1234"))("document-open-byte-boundary")
+	chk(kv{"document-open-byte-limit", isErr(d.Open("file:///third", "x"))(workspace.ErrLimit)}, kv{"rejected-open-does-not-charge-bytes", d.OpenBytes() == 20})
+	eCh := snd(d.Change("file:///first", first.Revision(), []source.Change{{Range: source.Span{Start: 16, End: 16}, Text: "q"}}))
+	cur, found := d.Snapshot("file:///first")
+	chk(kv{"document-file-limit-atomic", errors.Is(eCh, workspace.ErrLimit) && found && cur.Text() == first.Text() && cur.Revision() == first.Revision()}, kv{"document-limit-release", d.Close("file:///second")}, kv{"closing-one-buffer-keeps-other-charge", d.OpenBytes() == 16})
+	rec(d.Open("file:///third", "x"))("document-limit-recovers")
+	t := rec(d.BeginRead("file:///oversized"))("oversized-read-ticket")
+	entries := consumerDocuments("document-entry-limit", workspace.DocumentLimits{Entries: 1, FileBytes: 16, OpenBytes: 32})
+	rec(entries.Open("file:///one", "a"))("document-entry-limit-first")
+	chk(kv{"recovered-open-charged-once", d.OpenBytes() == 17}, kv{"disk-read-byte-limit", isErr(d.PublishRead(t, strings.Repeat("x", 17)))(workspace.ErrLimit)}, kv{"document-entry-limit-explicit", isErr(entries.Open("file:///two", "b"))(workspace.ErrLimit)})
+}
+func queueCases() {
+	check("zero-queue-capacity-rejected", snd(workspace.NewQueue(0)) != nil)
+	q := rec(workspace.NewQueue(2))("queue-created")
+	chk(kv{"queue-background-added", q.Put(j("file:///current", workspace.Background)) == nil}, kv{"queue-related-added", q.Put(j("file:///other", workspace.Related)) == nil}, kv{"queue-promotion-at-capacity", q.Put(j("file:///current", workspace.Current)) == nil && q.Len() == 2}, kv{"queue-coalesces-uri", q.Put(j("file:///current", workspace.Background)) == nil && q.Len() == 2}, kv{"queue-repeated-notification-is-idempotent", q.Put(j("file:///current", workspace.Current)) == nil && q.Len() == 2}, kv{"queue-full-explicit", errors.Is(q.Put(j("file:///overflow", workspace.Background)), workspace.ErrLimit) && q.Len() == 2})
+	job, found := q.Pop()
+	q.Remove("file:///other")
+	chk(kv{"queue-current-priority-preserved", found && job.URI == "file:///current" && job.Priority == workspace.Current}, kv{"queue-remove-clears-pending", !snd(q.Pop()) && q.Len() == 0}, kv{"queue-rejects-empty-uri", q.Put(j("", workspace.Current)) != nil}, kv{"queue-rejects-invalid-priority", q.Put(j("file:///invalid", 3)) != nil})
+}
+func queueFairnessCases() {
+	q, counts, valid := rec(workspace.NewQueue(3))("fair-queue-created"), map[workspace.Priority]int{}, true
+	for _, job := range []workspace.Job{j("file:///current", workspace.Current), j("file:///related", workspace.Related), j("file:///background", workspace.Background)} {
+		check("fair-queue-input-"+string(job.URI), q.Put(job) == nil)
+	}
+	for range 26 {
+		job, ok := q.Pop()
+		counts[job.Priority]++
+		valid = ok && q.Put(job) == nil && valid
+	}
+	chk(kv{"background-progress-under-continuous-edits", valid && counts[workspace.Background] >= 2}, kv{"related-progress-under-continuous-edits", valid && counts[workspace.Related] >= 8}, kv{"current-work-retains-majority", valid && counts[workspace.Current] >= 16})
+	workspaceEvidence["queueServiceCounts"] = map[string]int{"current": counts[workspace.Current], "related": counts[workspace.Related], "background": counts[workspace.Background]}
+}
+func workQueueCases() {
+	for _, lim := range [][2]int{{0, 1}, {1, 0}, {2, 1}} {
+		check(fmt.Sprintf("workqueue-invalid-limits-%v", lim), snd(workspace.NewWorkQueue(lim[0], lim[1])) != nil)
+	}
+	q := consumerWorkQueue(1, 4)
+	for _, job := range []workspace.Job{j("file:background-a", workspace.Background), j("file:related", workspace.Related), j("file:background-b", workspace.Background), j("file:foreground", workspace.Current)} {
+		check("workqueue-admitted-"+string(job.URI), q.Put(job) == nil)
+	}
+	chk(kv{"workqueue-bounds-ready-not-notifications", q.Len() == 1 && q.Backlog() == 3}, kv{"workqueue-overflow-retains-highest-priority", q.Put(j("file:related", workspace.Background)) == nil}, kv{"workqueue-outstanding-limit-explicit", errors.Is(q.Put(j("file:over-limit", workspace.Current)), workspace.ErrLimit)}, kv{"workqueue-invalid-uri", q.Put(workspace.Job{}) != nil}, kv{"workqueue-invalid-priority", q.Put(j("file:bad-priority", 3)) != nil})
+	var order []source.URI
+	for range 4 {
+		if t, ok := q.Pop(); ok {
+			order = append(order, t.URI)
+			check("workqueue-completed-"+string(t.URI), q.Complete(t))
+		}
+	}
+	chk(kv{"workqueue-overflow-priority-and-fifo", reflect.DeepEqual(order, []source.URI{"file:foreground", "file:related", "file:background-a", "file:background-b"})}, kv{"workqueue-complete-releases-capacity", q.Len() == 0 && q.Backlog() == 0 && q.Put(j("file:next", 0)) == nil})
+	q, uri := consumerWorkQueue(1, 2), source.URI("file:edited-during-analysis")
+	check("workqueue-initial-input", q.Put(j(uri, workspace.Background)) == nil)
+	first, ok := q.Pop()
+	check("workqueue-dispatch-reserves-uri", ok && q.Pending(uri) && q.Running(uri) && !q.Waiting(uri))
+	for _, p := range []workspace.Priority{workspace.Related, workspace.Current, workspace.Background} {
+		check(fmt.Sprintf("workqueue-inflight-notification-%d", p), q.Put(j(uri, p)) == nil)
+	}
+	chk(kv{"workqueue-running-not-dispatched-twice", !snd(q.Pop()) && q.Waiting(uri) && q.Backlog() == 1}, kv{"workqueue-first-completion-accepted", q.Complete(first)})
+	next, ok := q.Pop()
+	chk(kv{"workqueue-running-update-survives-completion", ok && next.URI == uri && next.Priority == workspace.Current}, kv{"workqueue-old-completion-cannot-release-next-run", !q.Complete(first) && q.Running(uri)}, kv{"workqueue-cross-owner-completion-rejected", !consumerWorkQueue(1, 1).Complete(next) && q.Running(uri)}, kv{"workqueue-followup-completes", q.Complete(next) && !q.Pending(uri)}, kv{"workqueue-zero-completion-rejected", !q.Complete(workspace.WorkTicket{})})
+	q, uri = consumerWorkQueue(1, 1), "file:removed-recreated"
+	check("workqueue-before-removal", q.Put(j(uri, workspace.Background)) == nil)
+	old, ok := q.Pop()
+	q.Remove(uri)
+	chk(kv{"workqueue-removal-run-started", ok}, kv{"workqueue-retired-run-keeps-bounded-reservation", q.Pending(uri) && q.Running(uri) && !q.Waiting(uri) && errors.Is(q.Put(j("file:unrelated", 0)), workspace.ErrLimit)}, kv{"workqueue-recreation-admitted", q.Put(j(uri, workspace.Current)) == nil}, kv{"workqueue-recreated-uri-waits-for-retired-worker", !snd(q.Pop())}, kv{"workqueue-retired-completion-only-releases-reservation", !q.Complete(old) && q.Waiting(uri) && !q.Running(uri)})
+	recT, ok := q.Pop()
+	chk(kv{"workqueue-recreated-notification-preserved", ok && recT.URI == uri && recT.Priority == workspace.Current}, kv{"workqueue-retired-replay-cannot-complete-recreation", !q.Complete(old) && q.Running(uri)}, kv{"workqueue-recreated-completes", q.Complete(recT)}, kv{"workqueue-retired-capacity-released", q.Put(j("file:unrelated", 0)) == nil})
+	q.Remove("file:unrelated")
+	check("workqueue-remove-waiting-clears-obligation", !q.Pending("file:unrelated") && q.Len() == 0 && q.Backlog() == 0)
+	q = consumerWorkQueue(1, 2)
+	check("workqueue-retired-extra-initial", q.Put(j("file:old", 0)) == nil)
+	old, ok = q.Pop()
+	q.Remove("file:old")
+	chk(kv{"workqueue-retired-extra-running", ok}, kv{"workqueue-retired-extra-allows-replacement-file", q.Put(j("file:new", 0)) == nil}, kv{"workqueue-true-limit-keeps-accepted-obligations", errors.Is(q.Put(j("file:overflow", 0)), workspace.ErrLimit) && q.Running("file:old") && q.Waiting("file:new") && !q.Pending("file:overflow")}, kv{"workqueue-retired-extra-released", !q.Complete(old)})
+	next, ok = q.Pop()
+	chk(kv{"workqueue-accepted-file-survives-limit", ok && next.URI == "file:new" && q.Complete(next)}, kv{"workqueue-rejected-event-can-retry", q.Put(j("file:overflow", 0)) == nil})
+	for _, ready := range []int{1, 2} {
+		fq, valid, counts, lastBg := consumerWorkQueue(ready, 3), true, [3]int{}, -1
+		for _, job := range []workspace.Job{j("file:continuous-current", workspace.Current), j("file:continuous-related", workspace.Related), j("file:continuous-background", workspace.Background)} {
+			valid = fq.Put(job) == nil && valid
+		}
+		for n := range 52 {
+			t, ok := fq.Pop()
+			if !ok {
+				valid = false
+				break
+			}
+			if counts[t.Priority]++; t.Priority == workspace.Background {
+				valid, lastBg = n-lastBg <= 13 && valid, n
+			}
+			valid = fq.Put(j(t.URI, t.Priority)) == nil && fq.Complete(t) && fq.Len() <= ready && valid
+		}
+		check(fmt.Sprintf("workqueue-small-ready-fairness-%d", ready), valid && counts == [3]int{32, 16, 4})
+		workspaceEvidence[fmt.Sprintf("workQueueServiceReady%d", ready)] = counts
+	}
+	wq := consumerWorkQueue(2, 2)
+	check("workqueue-wake-two-inputs", wq.Put(j("file:wake-a", 0)) == nil && wq.Put(j("file:wake-b", 0)) == nil)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	started, release, done, seen := make(chan workspace.WorkTicket, 2), make(chan struct{}), make(chan struct{}), map[source.URI]bool{}
+	go func() {
+		parallel(2, func(int) {
+			select {
+			case <-ctx.Done():
+			case <-wq.Wake():
+				if t, ok := wq.Pop(); ok {
+					defer wq.Complete(t)
+					started <- t
+					<-release
+				}
+			}
+		})
+		close(done)
+	}()
+	for len(seen) < 2 && ctx.Err() == nil {
+		select {
+		case t := <-started:
+			seen[t.URI] = true
+		case <-ctx.Done():
+		}
+	}
+	check("workqueue-coalesced-wake-serves-two-workers", len(seen) == 2 && wq.Running("file:wake-a") && wq.Running("file:wake-b"))
+	close(release)
+	cancel()
+	<-done
+	cq, cctx, ccancel := consumerWorkQueue(2, 32), context.Background(), context.CancelFunc(nil)
+	cctx, ccancel = context.WithTimeout(cctx, 5*time.Second)
+	var mu sync.Mutex
+	var invalid atomic.Bool
+	lock := func(fn func()) { mu.Lock(); fn(); mu.Unlock() }
+	failIf := func(bad bool) {
+		if bad {
+			invalid.Store(true)
+		}
+	}
+	accepted, completed, active, wDone := map[source.URI]int{}, map[source.URI]int{}, map[source.URI]int{}, make(chan struct{})
+	go func() {
+		parallel(4, func(int) {
+			for cctx.Err() == nil {
+				if t, ok := cq.Pop(); !ok {
+					select {
+					case <-cctx.Done():
+					case <-cq.Wake():
+					}
+					continue
+				} else {
+					var ver int
+					lock(func() { active[t.URI]++; failIf(active[t.URI] != 1); ver = accepted[t.URI] })
+					runtime.Gosched()
+					lock(func() { active[t.URI]--; completed[t.URI] = max(completed[t.URI], ver) })
+					failIf(!cq.Complete(t))
+				}
+			}
+		})
+		close(wDone)
+	}()
+	parallel(4, func(p int) {
+		for n := range 256 {
+			uri := source.URI(fmt.Sprintf("file:concurrent-%02d", (n*7+p*3)%32))
+			lock(func() { accepted[uri]++; failIf(cq.Put(j(uri, workspace.Priority((n+p)%3))) != nil) })
+			runtime.Gosched()
+		}
+	})
+	drained := false
+	for !drained && cctx.Err() == nil {
+		lock(func() {
+			drained = len(completed) == len(accepted)
+			for uri, ver := range accepted {
+				drained = completed[uri] == ver && !cq.Pending(uri) && drained
+			}
+		})
+		if !drained {
+			time.Sleep(time.Millisecond)
+		}
+	}
+	ccancel()
+	<-wDone
+	chk(kv{"workqueue-concurrent-inputs-all-observed", drained && !invalid.Load()}, kv{"workqueue-concurrent-drain-releases-all-work", cq.Len() == 0 && cq.Backlog() == 0})
+	workspaceEvidence["workQueueConcurrent"] = map[string]int{"workers": 4, "producers": 4, "uris": len(accepted), "notifications": 1024}
+}
+func membershipCases() {
+	var m, other workspace.Membership
+	initObs, old := m.Observe(), m.Start()
+	known := map[string]workspace.Observation{"removed": m.Observe(), "retained": m.Observe()}
+	chk(kv{"membership-before-first-pass-safe", !m.Seen(initObs) && !(workspace.ScanPass{}).Missing(initObs)}, kv{"membership-first-pass-finished", m.Finish(old, true)})
+	failed := m.Start()
+	known["retained"] = m.Observe()
+	chk(kv{"membership-active-pass-cannot-delete", !failed.Missing(known["removed"])}, kv{"membership-failed-pass-cannot-delete", !m.Finish(failed, false) && !failed.Missing(known["removed"]) && !m.Finish(failed, true)})
+	pass := m.Start()
+	known["retained"], known["watcher-created"] = m.Observe(), m.Observe()
+	chk(kv{"membership-watcher-is-current-observation", m.Seen(known["watcher-created"])}, kv{"membership-complete-pass-finishes", m.Finish(pass, true)})
+	var removed []string
+	for name, obs := range known {
+		if pass.Missing(obs) {
+			removed = append(removed, name)
+		}
+	}
+	newer := m.Start()
+	chk(kv{"membership-watcher-created-file-survives-sweep", reflect.DeepEqual(removed, []string{"removed"})}, kv{"membership-old-pass-cannot-delete-newer-input", !pass.Missing(known["removed"]) && !m.Finish(pass, true)}, kv{"membership-foreign-pass-rejected", !m.Finish(other.Start(), true) && !other.Seen(known["retained"])}, kv{"membership-replacement-pass-can-finish", m.Finish(newer, true)})
+}
+func queueCoordinationCases() {
+	type in struct {
+		s source.Snapshot
+		t index.Ticket
+	}
+	docs, idx := consumerDocuments("coordinator-documents", workspace.DocumentLimits{Entries: 8, FileBytes: 1024, OpenBytes: 8192}), consumerIndex("coordinator-index", index.Limits{Files: 8, Symbols: 16, References: 16, Bytes: 8192})
+	q, latest, uri := rec(workspace.NewQueue(4))("coordinator-queue-created"), map[source.URI]*in{}, source.URI("file:///active.yaml")
+	accept := func(s source.Snapshot, err error) (*in, error) {
+		if err != nil {
+			return nil, err
+		}
+		t, err := idx.Begin(s.URI(), "scope", s.Revision())
+		if err != nil {
+			return nil, err
+		}
+		latest[s.URI()] = &in{s, t}
+		return latest[s.URI()], q.Put(j(s.URI(), workspace.Current))
+	}
+	chg := func(text string) (*in, error) {
+		prev, _ := docs.Snapshot(uri)
+		return accept(docs.Change(uri, prev.Revision(), []source.Change{{Range: source.Span{End: len(prev.Text())}, Text: text}}))
+	}
+	take := func() (*in, bool) {
+		for job, ok := q.Pop(); ok; job, ok = q.Pop() {
+			if x, ok := latest[job.URI]; ok {
+				return x, true
+			}
+		}
+		return nil, false
+	}
+	complete := func(x *in) error {
+		t := x.s.Text()
+		_, err := idx.Commit(x.t, index.Facts{Symbols: []index.Symbol{{ID: "resource", Key: "key", Name: t, Span: source.Span{End: len(t)}, Selection: source.Span{End: len(t)}}}})
+		if err == nil && latest[x.s.URI()] == x {
+			delete(latest, x.s.URI())
+		}
+		return err
+	}
+	fresh := func(name string) bool {
+		f, ok, _ := idx.GetFile(uri)
+		return ok && f.Fresh && len(f.Facts.Symbols) == 1 && f.Facts.Symbols[0].Name == name
+	}
+	notify := func(x *in) error { return q.Put(j(x.s.URI(), workspace.Current)) }
+	first, e1 := accept(docs.Open(uri, "first"))
+	_, e2 := chg("second")
+	last, e3 := chg("third")
+	check("coordinator-pending-changes-coalesce", e1 == nil && e2 == nil && e3 == nil && q.Len() == 1)
+	taken, ok := take()
+	chk(kv{"coordinator-pending-pop-uses-latest-input", ok && taken == last && taken.s.Text() == "third"}, kv{"coordinator-pending-latest-committed", complete(taken) == nil && fresh("third")}, kv{"coordinator-pending-obsolete-ticket-rejected", errors.Is(complete(first), index.ErrStaleTicket)}, kv{"coordinator-committed-input-released", len(latest) == 0})
+	running, err := chg("running-old")
+	lease, ok := take()
+	_, e2 = chg("running-middle")
+	curIn, e3 := chg("running-new")
+	chk(kv{"coordinator-running-input-taken", err == nil && ok && lease == running}, kv{"coordinator-old-notice-while-pending-safe", notify(lease) == nil})
+	now, ok := take()
+	chk(kv{"coordinator-running-changes-use-latest-input", e2 == nil && e3 == nil && ok && now == curIn}, kv{"coordinator-late-worker-cannot-overwrite", complete(now) == nil && errors.Is(complete(lease), index.ErrStaleTicket) && fresh("running-new")}, kv{"coordinator-old-notice-after-commit-safe", notify(lease) == nil}, kv{"coordinator-completed-input-not-recreated", !snd(take()) && len(latest) == 0 && fresh("running-new")})
+	deleting, err := chg("will-delete")
+	check("coordinator-deletion-had-running-work", err == nil && snd(take()))
+	docs.Close(uri)
+	_, rmErr := idx.Remove(uri)
+	delete(latest, uri)
+	q.Remove(uri)
+	chk(kv{"coordinator-deleted-worker-cannot-commit", rmErr == nil && errors.Is(complete(deleting), index.ErrStaleTicket)}, kv{"coordinator-old-notice-after-delete-safe", notify(deleting) == nil})
+	_, exists, _ := idx.GetFile(uri)
+	check("coordinator-deleted-uri-cannot-resurrect", !snd(take()) && !exists && len(latest) == 0)
+	reopened, err := accept(docs.Open(uri, "reopened-new"))
+	check("coordinator-old-notice-after-reopen-safe", err == nil && notify(deleting) == nil)
+	reIn, ok := take()
+	chk(kv{"coordinator-reopen-uses-new-lifetime", err == nil && ok && reIn == reopened && reIn.s.Revision() > deleting.s.Revision()}, kv{"coordinator-reopen-rejects-old-fact-ticket", complete(reIn) == nil && errors.Is(complete(deleting), index.ErrStaleTicket) && fresh("reopened-new")})
+	bnd := rec(workspace.NewQueue(1))("coordinator-bounded-queue-created")
+	chk(kv{"coordinator-coalescing-at-capacity", bnd.Put(j("file:///a", workspace.Background)) == nil && bnd.Put(j("file:///a", workspace.Current)) == nil && bnd.Len() == 1}, kv{"coordinator-explicit-backpressure", errors.Is(bnd.Put(j("file:///b", workspace.Background)), workspace.ErrLimit)})
+	sel, ok := bnd.Pop()
+	check("coordinator-priority-promotion-preserved", ok && sel.URI == "file:///a" && sel.Priority == workspace.Current)
+	fair, valid, counts := rec(workspace.NewQueue(3))("coordinator-fair-queue-created"), true, map[source.URI]int{}
+	for _, job := range []workspace.Job{j("current", workspace.Current), j("related", workspace.Related), j("background", workspace.Background)} {
+		valid = fair.Put(job) == nil && valid
+	}
+	for range 13 {
+		job, ok := fair.Pop()
+		counts[job.URI]++
+		valid = valid && ok && fair.Put(job) == nil
+	}
+	check("coordinator-same-fair-service", valid && counts["current"] == 8 && counts["related"] == 4 && counts["background"] == 1)
+}
+func scannerCases() {
+	root, bg := fixtureDirectory("scanner"), context.Background()
+	defer os.RemoveAll(root)
+	for name, text := range map[string]string{"a.yaml": "name: a\n", "repo/one.yml": "name: one\n", "repo/two.yaml": "name: two\n", "readme.txt": "ordinary", "repo/binary.bin": "ordinary", "vendor/hidden.yaml": "ignored: true\n", ".git/hidden.yaml": "ignored: true\n"} {
+		check("scanner-fixture-"+name, writeFixture(root, name, text) == nil)
+	}
+	s := rec(yamlScanner(root, 32))("scanner-created-without-traversal")
+	defer s.Close()
+	b, err := s.Next(canceledCtx(), 1)
+	chk(kv{"scanner-late-fixture", writeFixture(root, "late.yaml", "name: late\n") == nil}, kv{"scanner-zero-work-rejected", snd(s.Next(bg, 0)) != nil}, kv{"scanner-excess-work-rejected", snd(s.Next(bg, 4097)) != nil}, kv{"scanner-cancel-not-complete", errors.Is(err, context.Canceled) && !b.Done && !b.Complete})
+	obs, want := drainScanner(s, 1), []string{filepath.Join(root, "a.yaml"), filepath.Join(root, "late.yaml"), filepath.Join(root, "repo", "one.yml"), filepath.Join(root, "repo", "two.yaml")}
+	sort.Strings(want)
+	sort.Strings(obs.files)
+	chk(kv{"scanner-resumes-to-complete", obs.err == nil && obs.done && obs.complete && obs.issues == 0}, kv{"scanner-candidates-exact-once", reflect.DeepEqual(obs.files, want)}, kv{"scanner-bounded-work", obs.maxBatch <= 1 && obs.visited > len(want)})
+	workspaceEvidence["smallScan"] = map[string]any{"visited": obs.visited, "files": len(obs.files), "maxBatchVisited": obs.maxBatch}
+	gen := rec(workspace.NewScanner([]string{root}, workspace.ScanOptions{MaxDirectories: 32}))("generic-scanner-created")
+	defer gen.Close()
+	gObs := drainScanner(gen, 8)
+	chk(kv{"scanner-no-hidden-yaml-or-directory-policy", gObs.err == nil && gObs.complete && len(gObs.files) == 8}, kv{"scanner-invalid-extension-rejected", snd(workspace.NewScanner([]string{root}, workspace.ScanOptions{Extensions: []string{"yaml"}, MaxDirectories: 32})) != nil}, kv{"scanner-invalid-exclude-rejected", snd(workspace.NewScanner([]string{root}, workspace.ScanOptions{ExcludeDirs: []string{"../escape"}, MaxDirectories: 32})) != nil}, kv{"scanner-invalid-directory-limit-rejected", snd(workspace.NewScanner([]string{root}, workspace.ScanOptions{})) != nil}, kv{"scanner-empty-root-rejected", snd(workspace.NewScanner([]string{""}, workspace.ScanOptions{MaxDirectories: 1})) != nil})
+	linkFile, linkDir := filepath.Join(root, "linked.yaml"), filepath.Join(root, "linked-dir")
+	if fErr, dErr := os.Symlink(filepath.Join(root, "a.yaml"), linkFile), os.Symlink(filepath.Join(root, "repo"), linkDir); fErr != nil || dErr != nil {
+		workspaceEvidence["symlinkCoverage"] = map[string]any{"status": "unavailable", "fileError": fmt.Sprint(fErr), "directoryError": fmt.Sprint(dErr)}
+		check("symlink-fixture-or-windows-restriction", runtime.GOOS == "windows")
 		return
 	}
-	defer os.RemoveAll(root)
-	valid := true
-	for n := 0; n < 1200; n++ {
-		valid = writeFixture(root, fmt.Sprintf("noise-%04d.txt", n), "noise") == nil && valid
+	ss := rec(yamlScanner(root, 32))("symlink-scanner-created")
+	defer ss.Close()
+	so, linked := drainScanner(ss, 8), false
+	for _, f := range so.files {
+		linked = linked || f == linkFile || strings.HasPrefix(f, linkDir+string(filepath.Separator))
 	}
-	valid = writeFixture(root, "current/target.yaml", "kind: Resource\n") == nil && valid
-	related := filepath.Join(root, "current")
-	target := filepath.Join(related, "target.yaml")
+	workspaceEvidence["symlinkCoverage"] = map[string]any{"status": "executed", "candidates": len(so.files)}
+	lr := rec(yamlScanner(linkDir, 32))("symlink-root-created-without-io")
+	defer lr.Close()
+	lo := drainScanner(lr, 8)
+	chk(kv{"symlinks-not-candidates-or-traversed", so.err == nil && so.done && so.complete && !linked && len(so.files) == 4}, kv{"symlink-root-explicitly-incomplete", lo.err == nil && lo.done && !lo.complete && lo.issues > 0 && len(lo.files) == 0})
+}
+func scannerFailureCases() {
+	root := fixtureDirectory("scanner-failures")
+	defer os.RemoveAll(root)
+	check("limited-root-fixture", writeFixture(root, "included.yaml", "name: included\n") == nil)
+	for n := range 4 {
+		check(fmt.Sprintf("limited-subdir-%d", n), writeFixture(root, fmt.Sprintf("dir-%d/file.yaml", n), "name: hidden\n") == nil)
+	}
+	s, missing, ord := rec(yamlScanner(root, 1))("limited-scanner-created"), rec(yamlScanner(filepath.Join(root, "does-not-exist"), 8))("missing-root-constructor-does-not-read"), rec(yamlScanner(root, 16))("priority-boundary-scanner-created")
+	defer missing.Close()
+	defer ord.Close()
+	obs, mObs := drainScanner(s, 4), drainScanner(missing, 2)
+	chk(kv{"directory-limit-not-false-complete", obs.err == nil && obs.done && !obs.complete && obs.issues > 0}, kv{"directory-limit-keeps-independent-files", reflect.DeepEqual(obs.files, []string{filepath.Join(root, "included.yaml")})}, kv{"limited-scanner-closed", s.Close() == nil}, kv{"missing-root-not-false-complete", mObs.err == nil && mObs.done && !mObs.complete && mObs.issues > 0}, kv{"priority-cannot-escape-root", ord.Prioritize(filepath.Dir(root)) != nil}, kv{"priority-cannot-bypass-exclude", ord.Prioritize(filepath.Join(root, "vendor")) != nil}, kv{"scanner-explicit-close", ord.Close() == nil})
+	b, err := ord.Next(context.Background(), 1)
+	check("closed-scanner-not-complete", err != nil && !b.Complete)
+}
+func scannerInteractionCases() {
+	root, bg := fixtureDirectory("scanner-interaction"), context.Background()
+	defer os.RemoveAll(root)
+	okFix := makeNoise(root, "bulk/%04d.yaml", "name: background\n", 800) && makeNoise(root, "bulk/%04d.txt", "ordinary", 800)
+	if check("large-fixture-created", okFix); !okFix {
+		return
+	}
+	s := rec(yamlScanner(root, 16))("interaction-scanner-created")
+	defer s.Close()
+	var prefixFiles []string
+	prefixVisited, prefixMaxBatch := 0, 0
+	for n := 0; n < 32 && (prefixVisited < 512 || len(prefixFiles) == 0); n++ {
+		b, err := s.Next(bg, 64)
+		if err != nil || b.Done {
+			check("background-scan-started", false)
+			return
+		}
+		prefixFiles, prefixVisited, prefixMaxBatch = append(prefixFiles, b.Files...), prefixVisited+b.Visited, max(prefixMaxBatch, b.Visited)
+	}
+	inBulk := true
+	for _, f := range prefixFiles {
+		inBulk = inBulk && strings.HasPrefix(f, filepath.Join(root, "bulk")+string(filepath.Separator))
+	}
+	intr, cErr := s.Next(canceledCtx(), 2)
+	chk(kv{"background-scan-started", prefixVisited >= 512 && len(prefixFiles) > 0 && inBulk}, kv{"priority-fixture-created", writeFixture(root, "active/current.yaml", "name: disk\n") == nil}, kv{"started-scan-cancel-not-complete", errors.Is(cErr, context.Canceled) && !intr.Done && !intr.Complete}, kv{"current-directory-prioritized", s.Prioritize(filepath.Join(root, "active")) == nil})
+	first, err := s.Next(bg, 2)
+	activePath := filepath.Join(root, "active", "current.yaml")
+	check("current-directory-served-before-bulk", err == nil && reflect.DeepEqual(first.Files, []string{activePath}) && !first.Done)
+	q, d, curURI, reads := rec(workspace.NewQueue(8))("interaction-queue-created"), consumerDocuments("interaction-documents", workspace.DocumentLimits{Entries: 4, FileBytes: 4096, OpenBytes: 8192}), source.URI("file:current-document"), 0
+	rec(d.Open(curURI, "name: unsaved\n"))("interaction-overlay-created")
+	chk(kv{"interaction-background-queued", q.Put(j("file:background", workspace.Background)) == nil}, kv{"interaction-current-queued", q.Put(j(curURI, workspace.Current)) == nil})
+	job, found := q.Pop()
+	t1, e1 := readForConsumer(bg, d, curURI, filepath.Join(root, "not-present.yaml"), 4096, &reads)
+	chk(kv{"current-document-runs-during-discovery", found && job.URI == curURI && e1 == nil && t1.Text() == "name: unsaved\n" && reads == 0}, kv{"interaction-overlay-closed", d.Close(curURI)})
+	t2, e2 := readForConsumer(bg, d, curURI, activePath, 4096, &reads)
+	chk(kv{"close-forces-new-disk-read", e2 == nil && t2.Text() == "name: disk\n" && reads == 1}, kv{"interaction-disk-edited", writeFixture(root, "active/current.yaml", "name: new-disk\n") == nil})
+	t3, e3 := readForConsumer(bg, d, curURI, activePath, 4096, &reads)
+	rem := drainScanner(s, 8)
+	allFiles, seen, onlyCand := append(append(prefixFiles, first.Files...), rem.files...), map[string]bool{}, true
+	for _, f := range allFiles {
+		onlyCand, seen[f] = onlyCand && filepath.Ext(f) == ".yaml" && !seen[f], true
+	}
+	totalVisited := prefixVisited + first.Visited + rem.visited
+	chk(kv{"consumer-cannot-reuse-old-disk-text", e3 == nil && t3.Text() == "name: new-disk\n" && reads == 2}, kv{"large-scan-progress-preserved", rem.err == nil && rem.done && rem.complete && len(allFiles) == 801 && onlyCand}, kv{"ordinary-files-never-become-parse-jobs", totalVisited >= 1600 && len(allFiles) == 801}, kv{"large-scan-work-stays-bounded", prefixMaxBatch <= 64 && first.Visited <= 2 && rem.maxBatch <= 8}, kv{"large-scan-does-not-restart-processed-prefix", totalVisited <= 1800})
+	workspaceEvidence["largeScan"] = map[string]any{"candidates": len(allFiles), "ordinaryFiles": 800, "visited": totalVisited, "maxVisited": 1800, "prefixVisited": prefixVisited, "maxBatchVisited": rem.maxBatch, "diskReads": reads}
+}
+func scannerLifecycleCases() {
+	root, bg := fixtureDirectory("scanner-lifecycle"), context.Background()
+	defer os.RemoveAll(root)
+	valid := makeNoise(root, "noise-%04d.txt", "noise", 1200) && writeFixture(root, "current/target.yaml", "kind: Resource\n") == nil
+	related, target := filepath.Join(root, "current"), filepath.Join(root, "current", "target.yaml")
 	want := []string{target}
-	for n := 0; n < 3; n++ {
-		path := fmt.Sprintf("background-%d/value.yaml", n)
-		valid = writeFixture(root, path, "kind: Resource\n") == nil && valid
-		want = append(want, filepath.Join(root, filepath.FromSlash(path)))
+	for n := range 3 {
+		p := fmt.Sprintf("background-%d/value.yaml", n)
+		valid, want = writeFixture(root, p, "kind: Resource\n") == nil && valid, append(want, filepath.Join(root, filepath.FromSlash(p)))
 	}
 	check("scanner-lifecycle-fixtures", valid)
-	scanner, err := workspace.NewScanner([]string{root, related}, workspace.ScanOptions{Extensions: []string{".yaml"}, MaxDirectories: 32})
-	check("scanner-lifecycle-created", err == nil)
-	if err != nil {
-		return
-	}
-	defer scanner.Close()
-	initial, err := scanner.Next(context.Background(), 1)
-	check("scanner-background-cursor-started-within-budget", err == nil && initial.Visited == 1 && !initial.Done)
-	priorityErr := scanner.Prioritize(related)
-	urgent, err := scanner.Next(context.Background(), 4)
-	check("scanner-related-directory-within-four-units", priorityErr == nil && err == nil && len(urgent.Files) == 1 && urgent.Files[0] == target)
-	ctx, cancel := context.WithCancel(context.Background())
+	s := rec(workspace.NewScanner([]string{root, related}, workspace.ScanOptions{Extensions: []string{".yaml"}, MaxDirectories: 32}))("scanner-lifecycle-created")
+	defer s.Close()
+	initB, e1 := s.Next(bg, 1)
+	pErr := s.Prioritize(related)
+	urg, e2 := s.Next(bg, 4)
+	ctx, cancel := context.WithCancel(bg)
 	defer cancel()
-	partial, err := scanner.Next(&cancelAfterChecks{Context: ctx, cancel: cancel, remaining: 11}, 100)
-	check("scanner-mid-scan-cancellation-explicit", errors.Is(err, context.Canceled) && partial.Visited > 0 && !partial.Complete)
-	remaining := drainScanner(scanner, 31)
-	files := append(append(append(initial.Files, urgent.Files...), partial.Files...), remaining.files...)
+	part, e3 := s.Next(&cancelAfterChecks{ctx, cancel, 11}, 100)
+	rem := drainScanner(s, 31)
+	files := append(append(append(initB.Files, urg.Files...), part.Files...), rem.files...)
 	sort.Strings(files)
 	sort.Strings(want)
-	check("scanner-overlapping-roots-resume-exactly", remaining.err == nil && remaining.done && remaining.complete && remaining.issues == 0 && len(initial.Issues)+len(urgent.Issues)+len(partial.Issues) == 0 && reflect.DeepEqual(files, want))
-	check("scanner-non-yaml-work-remains-bounded", remaining.maxBatch <= 31)
-	writeErr := writeFixture(root, "after-completion.yaml", "late: yes\n")
-	priorityErr = scanner.Prioritize(root)
-	again, err := scanner.Next(context.Background(), 10)
-	check("scanner-completed-directory-not-requeued", writeErr == nil && priorityErr == nil && err == nil && again.Done && again.Complete && len(again.Files) == 0)
-
+	wErr, pErr2 := writeFixture(root, "after-completion.yaml", "late: yes\n"), s.Prioritize(root)
+	again, e4 := s.Next(bg, 10)
+	chk(kv{"scanner-background-cursor-started-within-budget", e1 == nil && initB.Visited == 1 && !initB.Done}, kv{"scanner-related-directory-within-four-units", pErr == nil && e2 == nil && len(urg.Files) == 1 && urg.Files[0] == target}, kv{"scanner-mid-scan-cancellation-explicit", errors.Is(e3, context.Canceled) && part.Visited > 0 && !part.Complete}, kv{"scanner-overlapping-roots-resume-exactly", rem.err == nil && rem.done && rem.complete && rem.issues == 0 && len(initB.Issues)+len(urg.Issues)+len(part.Issues) == 0 && reflect.DeepEqual(files, want)}, kv{"scanner-non-yaml-work-remains-bounded", rem.maxBatch <= 31}, kv{"scanner-completed-directory-not-requeued", wErr == nil && pErr2 == nil && e4 == nil && again.Done && again.Complete && len(again.Files) == 0})
 	missing := filepath.Join(root, "initially-missing")
-	failed, err := workspace.NewScanner([]string{missing}, workspace.ScanOptions{MaxDirectories: 4})
-	check("scanner-lifecycle-missing-created", err == nil)
-	if err != nil {
-		return
-	}
+	failed := rec(workspace.NewScanner([]string{missing}, workspace.ScanOptions{MaxDirectories: 4}))("scanner-lifecycle-missing-created")
 	defer failed.Close()
-	bad, err := failed.Next(context.Background(), 10)
-	check("scanner-failed-directory-explicitly-incomplete", err == nil && bad.Done && !bad.Complete && len(bad.Issues) == 1)
-	writeErr = writeFixture(missing, "new.yaml", "late: yes\n")
-	priorityErr = failed.Prioritize(missing)
-	repaired, err := failed.Next(context.Background(), 10)
-	check("scanner-failed-directory-not-requeued-in-pass", writeErr == nil && priorityErr == nil && err == nil && repaired.Done && !repaired.Complete && len(repaired.Files) == 0)
+	bad, e1 := failed.Next(bg, 10)
+	wErr, pErr = writeFixture(missing, "new.yaml", "late: yes\n"), failed.Prioritize(missing)
+	rep, e2 := failed.Next(bg, 10)
+	chk(kv{"scanner-failed-directory-explicitly-incomplete", e1 == nil && bad.Done && !bad.Complete && len(bad.Issues) == 1}, kv{"scanner-failed-directory-not-requeued-in-pass", wErr == nil && pErr == nil && e2 == nil && rep.Done && !rep.Complete && len(rep.Files) == 0})
 }
-
-// Priority upgrades must reach an active or paused directory after it has left
-// the pending list. An upgraded cursor must retain its priority when resumed.
 func scannerPromotionCases() {
-	root := fixtureDirectory("scanner-promotions")
-	if root == "" {
-		return
-	}
+	root, bg := fixtureDirectory("scanner-promotions"), context.Background()
 	defer os.RemoveAll(root)
 	a, b, c := filepath.Join(root, "a"), filepath.Join(root, "b"), filepath.Join(root, "c")
-	valid := os.MkdirAll(b, 0700) == nil
-	for n := 0; n < 1000; n++ {
-		valid = writeFixture(root, fmt.Sprintf("a/noise-%04d.txt", n), "noise") == nil && valid
-	}
-	valid = writeFixture(root, "c/target.yaml", "kind: Resource\n") == nil && valid
-	check("scanner-promotion-fixtures", valid)
-	if !valid {
-		return
-	}
+	check("scanner-promotion-fixtures", os.MkdirAll(b, 0700) == nil && makeNoise(root, "a/noise-%04d.txt", "noise", 1000) && writeFixture(root, "c/target.yaml", "kind: Resource\n") == nil)
 	target := filepath.Join(c, "target.yaml")
-	for _, paused := range []bool{false, true} {
-		state := "active"
-		roots := []string{a, c}
-		if paused {
-			state, roots = "paused", []string{a, b, c}
-		}
-		scanner, err := workspace.NewScanner(roots, workspace.ScanOptions{Extensions: []string{".yaml"}, MaxDirectories: 8})
-		if err != nil {
-			check("scanner-"+state+"-directory-promotion-retained", false)
-			check("scanner-"+state+"-promotion-still-discovers-exactly", false)
-			continue
-		}
-		_, err = scanner.Next(context.Background(), 1)
-		accepted := err == nil
-		if paused {
-			accepted = scanner.Prioritize(b) == nil && accepted
-			_, err = scanner.Next(context.Background(), 1)
-			accepted = err == nil && accepted
-		}
-		accepted = scanner.Prioritize(a) == nil && accepted
-		if paused {
-			// Finish the empty priority directory and resume the promoted cursor.
-			_, err = scanner.Next(context.Background(), 2)
-			accepted = err == nil && accepted
-		}
-		accepted = scanner.Prioritize(c) == nil && accepted
-		batch, err := scanner.Next(context.Background(), 4)
-		check("scanner-"+state+"-directory-promotion-retained", accepted && err == nil && len(batch.Files) == 0 && batch.Visited == 4)
-		remaining := drainScanner(scanner, 31)
-		closeErr := scanner.Close()
-		check("scanner-"+state+"-promotion-still-discovers-exactly", accepted && remaining.complete && remaining.err == nil && remaining.issues == 0 && len(remaining.files) == 1 && remaining.files[0] == target && closeErr == nil)
+	for _, tc := range []struct {
+		state  string
+		paused bool
+		roots  []string
+	}{{"active", false, []string{a, c}}, {"paused", true, []string{a, b, c}}} {
+		s, err := workspace.NewScanner(tc.roots, workspace.ScanOptions{Extensions: []string{".yaml"}, MaxDirectories: 8})
+		ok := err == nil && snd(s.Next(bg, 1)) == nil && (!tc.paused || (s.Prioritize(b) == nil && snd(s.Next(bg, 1)) == nil)) && s.Prioritize(a) == nil && (!tc.paused || snd(s.Next(bg, 2)) == nil) && s.Prioritize(c) == nil
+		batch, err := s.Next(bg, 4)
+		rem := drainScanner(s, 31)
+		chk(kv{"scanner-" + tc.state + "-directory-promotion-retained", ok && err == nil && len(batch.Files) == 0 && batch.Visited == 4}, kv{"scanner-" + tc.state + "-promotion-still-discovers-exactly", ok && rem.complete && rem.err == nil && rem.issues == 0 && len(rem.files) == 1 && rem.files[0] == target && s.Close() == nil})
 	}
 }

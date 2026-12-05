@@ -2,73 +2,62 @@ package index
 
 import (
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 )
 
-type identity struct{ marker byte }
-type lookup struct {
-	scope Scope
-	key   Key
-}
-type uriSet map[source.URI]struct{}
-type stored struct {
-	scope Scope
-	facts Facts
-	bytes int
-}
-type entry struct {
-	uri      source.URI
-	scope    Scope
-	revision source.Revision
-	serial   uint64 // Nonzero while pending; zero after a successful commit.
-	data     *stored
-}
-type scopeState struct {
-	generation  uint64
-	files       map[source.URI]*scopeMember
-	first, last *scopeMember
-	pending     int // Number of true values; State remains O(1).
-}
-
-// Links borrow the existing file entry, not another URI or symbol snapshot. A
-// query retains one position between short locks; scope mutation invalidates
-// that position before the borrowed entry can be dereferenced again.
-type scopeMember struct {
-	file           *entry
-	pending        bool
-	previous, next *scopeMember
-}
-
-// Index supports concurrent calls. Construct it with New and do not copy it.
-// Input slices must not be concurrently modified during a call. Returned slices
-// are independent copies; no method retains caller-owned mutable containers.
-type Index struct {
-	mu                     sync.RWMutex
-	owner                  *identity
-	limits                 Limits
-	generation             uint64
-	files                  map[source.URI]*entry
-	scopes                 map[Scope]*scopeState
-	definitions            map[lookup]uriSet
-	dependencies           map[lookup]uriSet
-	symbols, uses, strings int
-}
+type (
+	identity struct{ marker byte }
+	lookup   struct {
+		scope Scope
+		key   Key
+	}
+	uriSet map[source.URI]struct{}
+	stored struct {
+		scope Scope
+		facts Facts
+		bytes int
+	}
+	entry struct {
+		uri      source.URI
+		scope    Scope
+		revision source.Revision
+		serial   uint64
+		data     *stored
+	}
+	scopeState struct {
+		generation  uint64
+		files       map[source.URI]*scopeMember
+		first, last *scopeMember
+		pending     int
+	}
+	scopeMember struct {
+		file           *entry
+		pending        bool
+		previous, next *scopeMember
+	}
+	Index struct {
+		mu                        sync.RWMutex
+		owner                     *identity
+		limits                    Limits
+		generation                uint64
+		files                     map[source.URI]*entry
+		scopes                    map[Scope]*scopeState
+		definitions, dependencies map[lookup]uriSet
+		symbols, uses, strings    int
+	}
+)
 
 func New(limits Limits) (*Index, error) {
 	if limits.Files <= 0 || limits.Symbols <= 0 || limits.References <= 0 || limits.Bytes <= 0 {
 		return nil, fmt.Errorf("index: limits must be positive")
 	}
-	return &Index{owner: &identity{}, limits: limits, files: map[source.URI]*entry{},
-		scopes: map[Scope]*scopeState{}, definitions: map[lookup]uriSet{}, dependencies: map[lookup]uriSet{}}, nil
+	return &Index{owner: &identity{}, limits: limits, files: map[source.URI]*entry{}, scopes: map[Scope]*scopeState{}, definitions: map[lookup]uriSet{}, dependencies: map[lookup]uriSet{}}, nil
 }
-
-// Begin invalidates locations immediately but retains old summaries for change
-// comparison and dependency scheduling. Repeated Begin does not add pending
-// files. Equal revisions allow configuration recomputation; lower ones fail.
 func (i *Index) Begin(uri source.URI, scope Scope, revision source.Revision) (Ticket, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -100,18 +89,13 @@ func (i *Index) Begin(uri source.URI, scope Scope, revision source.Revision) (Ti
 	} else if e.scope != scope && (e.data == nil || e.data.scope != e.scope) {
 		i.detach(e.scope, e.uri)
 	}
-	e.scope = Scope(strings.Clone(string(scope)))
-	e.revision, e.serial = revision, i.generation
-	i.strings = bytes + len(scope)
+	e.scope, e.revision, e.serial, i.strings = Scope(strings.Clone(string(scope))), revision, i.generation, bytes+len(scope)
 	i.attach(e.scope, e.uri, true)
 	if e.data != nil && e.data.scope != e.scope {
 		i.attach(e.data.scope, e.uri, true)
 	}
-	return Ticket{owner: i.owner, uri: e.uri, serial: e.serial}, nil
+	return Ticket{i.owner, e.uri, e.serial}, nil
 }
-
-// Commit atomically replaces one file. Invalid input or a capacity failure
-// leaves it pending and the ticket retryable. A successful ticket is consumed.
 func (i *Index) Commit(ticket Ticket, facts Facts) (Change, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -123,40 +107,28 @@ func (i *Index) Commit(ticket Ticket, facts Facts) (Change, error) {
 	if err != nil {
 		return Change{}, err
 	}
-	if err := validate(facts); err != nil {
+	if err = validate(facts); err != nil {
 		return Change{}, err
 	}
-	if len(e.scope) > i.limits.Bytes-bytes {
+	if len(e.scope) > i.limits.Bytes-bytes || !i.fits(e.data, facts, bytes+len(e.scope)) {
 		return Change{}, ErrLimit
+	}
+	if err = i.advance(); err != nil {
+		return Change{}, err
 	}
 	bytes += len(e.scope)
-	if !i.fits(e.data, facts, bytes) {
-		return Change{}, ErrLimit
-	}
-	if err := i.advance(); err != nil {
-		return Change{}, err
-	}
-	changed := e.data == nil || e.data.scope != e.scope || !sameMeaning(e.data.facts, facts)
-	affected := uriSet{e.uri: {}}
+	changed, affected := e.data == nil || e.data.scope != e.scope || !sameMeaning(e.data.facts, facts), uriSet{e.uri: {}}
 	if changed {
 		i.affected(e.data, affected)
 		i.affected(&stored{scope: e.scope, facts: facts}, affected)
 	}
 	i.forget(e)
-	e.data = &stored{scope: e.scope, facts: cloneFacts(facts), bytes: bytes}
-	e.serial = 0
-	i.symbols += len(facts.Symbols)
-	i.uses += useCount(facts)
-	i.strings += bytes
-	i.link(e)
+	e.data, e.serial = &stored{e.scope, cloneFacts(facts), bytes}, 0
+	i.symbols, i.uses, i.strings = i.symbols+len(facts.Symbols), i.uses+useCount(facts), i.strings+bytes
+	i.updateLinks(e.data.scope, e.uri, e.data.facts, true)
 	i.attach(e.scope, e.uri, false)
 	return Change{i.generation, changed, sortedURIs(affected)}, nil
 }
-
-// Reuse restores the retained commit without copying its facts. The caller must
-// first verify that the input bytes and all interpretation settings are unchanged.
-// The original ticket must still be current, and the committed scope must match.
-// ErrNoPrevious leaves the ticket available for a normal Commit after analysis.
 func (i *Index) Reuse(ticket Ticket) (Change, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -174,9 +146,6 @@ func (i *Index) Reuse(ticket Ticket) (Change, error) {
 	i.attach(e.scope, e.uri, false)
 	return Change{Generation: i.generation, Affected: []source.URI{e.uri}}, nil
 }
-
-// Remove releases all retained facts and budgets and invalidates pending
-// tickets. Removing an unknown URI is a no-op and does not change generations.
 func (i *Index) Remove(uri source.URI) (Change, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
@@ -187,27 +156,21 @@ func (i *Index) Remove(uri source.URI) (Change, error) {
 	if err := i.advance(); err != nil {
 		return Change{}, err
 	}
-	affected := uriSet{e.uri: {}}
+	affected, changed := uriSet{e.uri: {}}, e.data != nil
 	i.affected(e.data, affected)
-	changed := e.data != nil
 	i.forget(e)
 	i.detach(e.scope, e.uri)
 	i.strings -= len(e.uri) + len(e.scope)
 	delete(i.files, e.uri)
 	return Change{i.generation, changed, sortedURIs(affected)}, nil
 }
-
 func (i *Index) ticketEntry(ticket Ticket) (*entry, error) {
-	if ticket.owner == nil || ticket.owner != i.owner {
-		return nil, ErrStaleTicket
-	}
 	e := i.files[ticket.uri]
-	if e == nil || e.serial != ticket.serial {
+	if ticket.owner == nil || ticket.owner != i.owner || e == nil || e.serial != ticket.serial {
 		return nil, ErrStaleTicket
 	}
 	return e, nil
 }
-
 func (i *Index) advance() error {
 	if i.generation == ^uint64(0) {
 		return fmt.Errorf("index: generation exhausted")
@@ -215,140 +178,96 @@ func (i *Index) advance() error {
 	i.generation++
 	return nil
 }
-
 func (i *Index) attach(scope Scope, uri source.URI, pending bool) {
 	s := i.scopes[scope]
 	if s == nil {
 		s = &scopeState{files: map[source.URI]*scopeMember{}}
 		i.scopes[scope] = s
 	}
-	member := s.files[uri]
-	if member == nil {
-		member = &scopeMember{file: i.files[uri], previous: s.last}
+	m := s.files[uri]
+	if m == nil {
+		m = &scopeMember{file: i.files[uri], previous: s.last}
 		if s.last != nil {
-			s.last.next = member
+			s.last.next = m
 		} else {
-			s.first = member
+			s.first = m
 		}
-		s.last = member
-		s.files[uri] = member
+		s.last, s.files[uri] = m, m
 	}
-	if member.pending != pending {
+	if m.pending != pending {
 		if pending {
 			s.pending++
 		} else {
 			s.pending--
 		}
 	}
-	member.pending = pending
-	s.generation = i.generation
+	m.pending, s.generation = pending, i.generation
 }
-
 func (i *Index) detach(scope Scope, uri source.URI) {
 	s := i.scopes[scope]
-	if s == nil {
+	if s == nil || s.files[uri] == nil {
 		return
 	}
-	member := s.files[uri]
-	if member == nil {
-		return
-	}
-	if member.pending {
+	m := s.files[uri]
+	if m.pending {
 		s.pending--
 	}
-	if member.previous != nil {
-		member.previous.next = member.next
+	if m.previous != nil {
+		m.previous.next = m.next
 	} else {
-		s.first = member.next
+		s.first = m.next
 	}
-	if member.next != nil {
-		member.next.previous = member.previous
+	if m.next != nil {
+		m.next.previous = m.previous
 	} else {
-		s.last = member.previous
+		s.last = m.previous
 	}
-	member.previous, member.next = nil, nil
-	delete(s.files, uri)
-	s.generation = i.generation
-	if len(s.files) == 0 {
+	m.previous, m.next, s.generation = nil, nil, i.generation
+	if delete(s.files, uri); len(s.files) == 0 {
 		delete(i.scopes, scope)
 	}
 }
-
-func add(table map[lookup]uriSet, key lookup, uri source.URI) {
-	if table[key] == nil {
-		table[key] = uriSet{}
+func (i *Index) updateLinks(scope Scope, uri source.URI, f Facts, addLink bool) {
+	op := func(t map[lookup]uriSet, k Key) {
+		key := lookup{scope, k}
+		if addLink {
+			if t[key] == nil {
+				t[key] = uriSet{}
+			}
+			t[key][uri] = struct{}{}
+		} else if delete(t[key], uri); len(t[key]) == 0 {
+			delete(t, key)
+		}
 	}
-	table[key][uri] = struct{}{}
-}
-
-func drop(table map[lookup]uriSet, key lookup, uri source.URI) {
-	delete(table[key], uri)
-	if len(table[key]) == 0 {
-		delete(table, key)
+	for _, s := range f.Symbols {
+		op(i.definitions, s.Key)
 	}
-}
-
-func (i *Index) link(e *entry) {
-	for _, symbol := range e.data.facts.Symbols {
-		add(i.definitions, lookup{e.data.scope, symbol.Key}, e.uri)
+	for _, r := range f.References {
+		op(i.dependencies, r.Target)
 	}
-	for _, ref := range e.data.facts.References {
-		add(i.dependencies, lookup{e.data.scope, ref.Target}, e.uri)
-	}
-	for _, key := range e.data.facts.Dependencies {
-		add(i.dependencies, lookup{e.data.scope, key}, e.uri)
+	for _, k := range f.Dependencies {
+		op(i.dependencies, k)
 	}
 }
-
 func (i *Index) forget(e *entry) {
-	old := e.data
-	if old == nil {
-		return
+	if old := e.data; old != nil {
+		i.updateLinks(old.scope, e.uri, old.facts, false)
+		i.symbols, i.uses, i.strings = i.symbols-len(old.facts.Symbols), i.uses-useCount(old.facts), i.strings-old.bytes
+		if old.scope != e.scope {
+			i.detach(old.scope, e.uri)
+		}
+		e.data = nil
 	}
-	for _, symbol := range old.facts.Symbols {
-		drop(i.definitions, lookup{old.scope, symbol.Key}, e.uri)
-	}
-	for _, ref := range old.facts.References {
-		drop(i.dependencies, lookup{old.scope, ref.Target}, e.uri)
-	}
-	for _, key := range old.facts.Dependencies {
-		drop(i.dependencies, lookup{old.scope, key}, e.uri)
-	}
-	i.symbols -= len(old.facts.Symbols)
-	i.uses -= useCount(old.facts)
-	i.strings -= old.bytes
-	if old.scope != e.scope {
-		i.detach(old.scope, e.uri)
-	}
-	e.data = nil
 }
-
 func (i *Index) affected(data *stored, result uriSet) {
-	if data == nil || len(data.facts.Symbols) == 0 {
-		return
-	}
-	if len(data.facts.Symbols) == 1 {
-		for uri := range i.dependencies[lookup{data.scope, data.facts.Symbols[0].Key}] {
-			result[uri] = struct{}{}
-		}
-		return
-	}
-	keys := make(map[Key]struct{}, len(data.facts.Symbols))
-	for _, symbol := range data.facts.Symbols {
-		keys[symbol.Key] = struct{}{}
-	}
-	for key := range keys {
-		for uri := range i.dependencies[lookup{data.scope, key}] {
-			result[uri] = struct{}{}
+	if data != nil {
+		for _, s := range data.facts.Symbols {
+			for uri := range i.dependencies[lookup{data.scope, s.Key}] {
+				result[uri] = struct{}{}
+			}
 		}
 	}
 }
-
 func sortedURIs(set uriSet) []source.URI {
-	result := make([]source.URI, 0, len(set))
-	for uri := range set {
-		result = append(result, uri)
-	}
-	sort.Slice(result, func(a, b int) bool { return result[a] < result[b] })
-	return result
+	return append([]source.URI{}, slices.Sorted(maps.Keys(set))...)
 }

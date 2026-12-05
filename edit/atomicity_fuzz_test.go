@@ -1,10 +1,11 @@
 package edit_test
 
 import (
-	"github.com/lazysnail1024/k8s-crd-toolkit/edit"
-	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/lazysnail1024/k8s-crd-toolkit/edit"
+	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 )
 
 func FuzzAtomicEdit(f *testing.F) {
@@ -15,18 +16,16 @@ func FuzzAtomicEdit(f *testing.F) {
 			t.Skip()
 		}
 		s, _ := source.New("file:///fuzz", 1, before)
-		plan := edit.Plan{BaseRevision: 1, Replacements: []edit.Replacement{{Span: source.Span{Start: 0, End: len(before)}, ExpectedText: before, NewText: after}}}
-		got, err := edit.Apply(s, 2, plan)
-		if err != nil || got.Text() != after || s.Text() != before {
+		plan := edit.Plan{BaseRevision: 1, Replacements: []edit.Replacement{{Span: source.Span{End: len(before)}, ExpectedText: before, NewText: after}}}
+		if got, err := edit.Apply(s, 2, plan); err != nil || got.Text() != after || s.Text() != before {
 			t.Fatal("replacement or immutability")
 		}
 		plan.BaseRevision = 0
-		if _, err = edit.Apply(s, 2, plan); err == nil {
+		if _, err := edit.Apply(s, 2, plan); err == nil {
 			t.Fatal("stale revision accepted")
 		}
-		plan.BaseRevision = 1
-		plan.Replacements[0].ExpectedText = before + "!"
-		if _, err = edit.Apply(s, 2, plan); err == nil || s.Text() != before {
+		plan.BaseRevision, plan.Replacements[0].ExpectedText = 1, before+"!"
+		if _, err := edit.Apply(s, 2, plan); err == nil || s.Text() != before {
 			t.Fatal("wrong source accepted")
 		}
 	})
