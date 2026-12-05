@@ -2,10 +2,11 @@ package yamlview_test
 
 import (
 	"context"
-	"github.com/lazysnail1024/k8s-crd-toolkit/source"
-	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/lazysnail1024/k8s-crd-toolkit/source"
+	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
 )
 
 func FuzzParseRecovery(f *testing.F) {
@@ -28,8 +29,7 @@ func FuzzParseRecovery(f *testing.F) {
 		if err != nil || len(v.Documents()) != 1 || !v.Documents()[0].Complete() || len(v.Issues()) != 0 {
 			t.Fatal("parser failed to recover")
 		}
-		members := v.Documents()[0].Root().Members()
-		if len(members) != 1 || members[0].Key.Raw() != "key" || members[0].Value.Raw() != "value" {
+		if ms := v.Documents()[0].Root().Members(); len(ms) != 1 || ms[0].Key.Raw() != "key" || ms[0].Value.Raw() != "value" {
 			t.Fatal("known mapping changed")
 		}
 	})

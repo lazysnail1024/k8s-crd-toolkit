@@ -1,25 +1,18 @@
 package main
 
 import (
-	"encoding/json"
-	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
-type ablationVariant struct {
-	Name      string
-	File      string
-	Old       string
-	New       string
-	Assertion string
-}
+type ablationVariant struct{ Name, File, Old, New, Assertion string }
 
 var registeredAblations = []ablationVariant{
 	{"source", "source/snapshot.go", "next <= s.revision", "false", "revision"},
@@ -59,267 +52,97 @@ var registeredAblations = []ablationVariant{
 	{"workspace-filter", "workspace/scanner.go", "if len(s.extensions) != 0 && !s.extensions[strings.ToLower(filepath.Ext(entry.Name()))] {", "if false {", "scanner-candidates-exact-once"},
 }
 
-var serialAblationSuites = map[string]bool{
-	"resources": true,
-	"retention": true,
-	"resume":    true,
+func runBatched[T any](workers int, par, ser []T, fn func(T)) {
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for _, item := range par {
+		wg.Add(1)
+		go func() { defer wg.Done(); sem <- struct{}{}; defer func() { <-sem }(); fn(item) }()
+	}
+	wg.Wait()
+	for _, item := range ser {
+		fn(item)
+	}
 }
-
-func cmdAblate(args []string) error {
-	fs := flag.NewFlagSet("ablate", flag.ContinueOnError)
-	rootFlag := fs.String("root", "", "repository root")
-	outFlag := fs.String("output", "artifacts/ablations", "output directory")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	root, err := findRepoRoot(*rootFlag)
-	if err != nil {
-		return err
-	}
-	outDir := *outFlag
-	if !filepath.IsAbs(outDir) {
-		outDir = filepath.Join(root, outDir)
-	}
-	if err := os.MkdirAll(outDir, 0o755); err != nil {
-		return err
-	}
-
-	requested := fs.Args()
+func cmdAblate(args []string) {
+	root, outDir, req := parseCommonFlags("ablate", "artifacts/ablations", args, nil)
 	selected := registeredAblations
-	if len(requested) > 0 {
-		known := map[string]ablationVariant{}
+	if len(req) > 0 {
+		known, seen := map[string]ablationVariant{}, map[string]bool{}
 		for _, v := range registeredAblations {
 			known[v.Name] = v
 		}
-		seen := map[string]bool{}
 		selected = nil
-		for _, name := range requested {
+		for _, name := range req {
 			v, ok := known[name]
-			if !ok {
-				return fmt.Errorf("unknown ablation variant %q", name)
-			}
-			if seen[name] {
-				return fmt.Errorf("duplicate ablation variant %q", name)
-			}
-			seen[name] = true
-			selected = append(selected, v)
+			require(ok && !seen[name], "unknown/duplicate ablation %q", name)
+			seen[name], selected = true, append(selected, v)
 		}
 	}
-
-	started := time.Now()
-	suiteSet := map[string]bool{}
-	var parallelSuites, serialSuites []string
-	for _, v := range selected {
-		suite := strings.SplitN(v.Name, "-", 2)[0]
-		if suiteSet[suite] {
-			continue
-		}
-		suiteSet[suite] = true
-		if serialAblationSuites[suite] {
-			serialSuites = append(serialSuites, suite)
+	started, serialSuites := time.Now(), map[string]bool{"resources": true, "retention": true, "resume": true}
+	parSet, serSet, parIdx, serIdx := map[string]bool{}, map[string]bool{}, []int{}, []int{}
+	for i, v := range selected {
+		if suite := strings.SplitN(v.Name, "-", 2)[0]; serialSuites[suite] {
+			serSet[suite], serIdx = true, append(serIdx, i)
 		} else {
-			parallelSuites = append(parallelSuites, suite)
+			parSet[suite], parIdx = true, append(parIdx, i)
 		}
 	}
-	sort.Strings(parallelSuites)
-	sort.Strings(serialSuites)
-
-	workers := runtime.NumCPU()
-	if workers > 4 {
-		workers = 4
-	}
-	if workers < 1 {
-		workers = 1
-	}
-
-	runTmp, err := os.MkdirTemp("", "toolkit-ablation-work-")
-	if err != nil {
-		return err
-	}
+	runTmp := mustVal(os.MkdirTemp("", "toolkit-ablation-work-"))
 	defer os.RemoveAll(runTmp)
-
-	baselines := map[string]consumerRunResult{}
+	workers, baselines := max(1, min(4, runtime.NumCPU())), map[string]consumerRunResult{}
 	var baseMu sync.Mutex
 	var baseErr error
-	runBaseline := func(suite string) {
+	runBatched(workers, slices.Sorted(maps.Keys(parSet)), slices.Sorted(maps.Keys(serSet)), func(suite string) {
 		res, err := runReplaceConsumerStage(root, root, suite+"-ablation-baseline", filepath.Join(runTmp, "baseline-"+suite), false)
 		baseMu.Lock()
-		defer baseMu.Unlock()
 		baselines[suite] = res
-		if err != nil || !res.Passed {
-			if baseErr == nil {
-				baseErr = fmt.Errorf("baseline failed for suite %s: %v", suite, err)
+		if (err != nil || !res.Passed) && baseErr == nil {
+			baseErr = fmt.Errorf("baseline failed for %s: %v", suite, err)
+		}
+		baseMu.Unlock()
+	})
+	must(baseErr)
+	cases := make([]map[string]any, len(selected))
+	runBatched(workers, parIdx, serIdx, func(i int) {
+		v, vStart := selected[i], time.Now()
+		row := map[string]any{"variant": v.Name, "file": v.File, "expectedFailedAssertion": v.Assertion, "buildSucceeded": false, "consumerExitCode": 0, "passed": false}
+		err := catch(func() {
+			require(baselines[strings.SplitN(v.Name, "-", 2)[0]].Assertions[v.Assertion], "baseline never passed %q", v.Assertion)
+			tmpDir := mustVal(os.MkdirTemp("", "toolkit-ablation-"))
+			defer os.RemoveAll(tmpDir)
+			target := filepath.Join(tmpDir, "toolkit")
+			copyTree(root, target, map[string]bool{".git": true, "artifacts": true, "__pycache__": true})
+			mutPath := filepath.Join(target, filepath.FromSlash(v.File))
+			before := string(mustVal(os.ReadFile(mutPath)))
+			require(strings.Contains(before, v.Old), "mutation snippet missing in %s", v.File)
+			must(os.WriteFile(mutPath, []byte(strings.Replace(before, v.Old, v.New, 1)), 0o644))
+			obs, _ := runReplaceConsumerStage(root, target, v.Name+"-ablation", filepath.Join(runTmp, "variant-"+v.Name), false)
+			val, hasVal := obs.Assertions[v.Assertion]
+			if hasVal {
+				row["assertionValue"] = val
 			}
-		}
-	}
-
-	sem := make(chan struct{}, workers)
-	var wg sync.WaitGroup
-	for _, suite := range parallelSuites {
-		suite := suite
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			runBaseline(suite)
-		}()
-	}
-	wg.Wait()
-	for _, suite := range serialSuites {
-		if baseErr != nil {
-			break
-		}
-		runBaseline(suite)
-	}
-	if baseErr != nil {
-		return baseErr
-	}
-
-	type ablationCase struct {
-		Variant                 string  `json:"variant"`
-		File                    string  `json:"file"`
-		ExpectedFailedAssertion string  `json:"expectedFailedAssertion"`
-		BuildSucceeded          bool    `json:"buildSucceeded"`
-		ConsumerExitCode        int     `json:"consumerExitCode"`
-		AssertionValue          *bool   `json:"assertionValue,omitempty"`
-		ElapsedSeconds          float64 `json:"elapsedSeconds"`
-		Passed                  bool    `json:"passed"`
-		Error                   string  `json:"error,omitempty"`
-	}
-
-	runVariant := func(v ablationVariant) ablationCase {
-		vStart := time.Now()
-		suite := strings.SplitN(v.Name, "-", 2)[0]
-		row := ablationCase{
-			Variant:                 v.Name,
-			File:                    v.File,
-			ExpectedFailedAssertion: v.Assertion,
-		}
-		if !baselines[suite].Assertions[v.Assertion] {
-			row.Error = fmt.Sprintf("baseline never passed named assertion %q", v.Assertion)
-			row.ElapsedSeconds = time.Since(vStart).Seconds()
-			return row
-		}
-		tmpDir, err := os.MkdirTemp("", "toolkit-ablation-")
+			passed := obs.BuildSucceeded && obs.Error == "" && obs.ConsumerExit == 1 && !obs.Passed && hasVal && !val
+			row["buildSucceeded"], row["consumerExitCode"], row["passed"] = obs.BuildSucceeded, obs.ConsumerExit, passed
+			require(passed, "%s", pick(obs.Error != "", obs.Error, fmt.Sprintf("mutation %s survived (build=%v exit=%d)", v.Name, obs.BuildSucceeded, obs.ConsumerExit)))
+		})
+		row["elapsedSeconds"] = time.Since(vStart).Seconds()
 		if err != nil {
-			row.Error = err.Error()
-			row.ElapsedSeconds = time.Since(vStart).Seconds()
-			return row
-		}
-		defer os.RemoveAll(tmpDir)
-
-		target := filepath.Join(tmpDir, "toolkit")
-		if err := copyTree(root, target, map[string]bool{".git": true, "artifacts": true, "__pycache__": true}); err != nil {
-			row.Error = err.Error()
-			row.ElapsedSeconds = time.Since(vStart).Seconds()
-			return row
-		}
-		mutPath := filepath.Join(target, filepath.FromSlash(v.File))
-		beforeBytes, err := os.ReadFile(mutPath)
-		if err != nil {
-			row.Error = err.Error()
-			row.ElapsedSeconds = time.Since(vStart).Seconds()
-			return row
-		}
-		before := string(beforeBytes)
-		if !strings.Contains(before, v.Old) {
-			row.Error = fmt.Sprintf("mutation snippet no longer matches %s", v.File)
-			row.ElapsedSeconds = time.Since(vStart).Seconds()
-			return row
-		}
-		after := strings.Replace(before, v.Old, v.New, 1)
-		if err := os.WriteFile(mutPath, []byte(after), 0o644); err != nil {
-			row.Error = err.Error()
-			row.ElapsedSeconds = time.Since(vStart).Seconds()
-			return row
-		}
-		obs, _ := runReplaceConsumerStage(root, target, v.Name+"-ablation", filepath.Join(runTmp, "variant-"+v.Name), false)
-		row.BuildSucceeded = obs.BuildSucceeded
-		row.ConsumerExitCode = obs.ConsumerExit
-		if val, ok := obs.Assertions[v.Assertion]; ok {
-			vv := val
-			row.AssertionValue = &vv
-		}
-		row.ElapsedSeconds = time.Since(vStart).Seconds()
-		// A valid ablation kill requires clean build, consumer exit 1, no runner error,
-		// and the exact named behavior assertion turning false.
-		val, hasVal := obs.Assertions[v.Assertion]
-		row.Passed = obs.BuildSucceeded && obs.Error == "" && obs.ConsumerExit == 1 && !obs.Passed && hasVal && !val
-		if !row.Passed {
-			if obs.Error != "" {
-				row.Error = obs.Error
-			} else {
-				row.Error = fmt.Sprintf("mutation %s survived or failed unexpectedly (build=%v exit=%d assertionPresent=%v assertionVal=%v)",
-					v.Name, obs.BuildSucceeded, obs.ConsumerExit, hasVal, val)
-			}
-		}
-		return row
-	}
-
-	cases := make([]ablationCase, len(selected))
-	var parallelIdx, serialIdx []int
-	for i, v := range selected {
-		suite := strings.SplitN(v.Name, "-", 2)[0]
-		if serialAblationSuites[suite] {
-			serialIdx = append(serialIdx, i)
+			row["error"] = err.Error()
 		} else {
-			parallelIdx = append(parallelIdx, i)
+			fmt.Printf("%s %s killed (%.2fs)\n", v.Name, v.Assertion, row["elapsedSeconds"])
 		}
-	}
-
-	for _, i := range parallelIdx {
-		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			c := runVariant(selected[i])
-			cases[i] = c
-			if c.Passed {
-				fmt.Printf("%s %s killed (%.2fs)\n", c.Variant, c.ExpectedFailedAssertion, c.ElapsedSeconds)
-			}
-		}()
-	}
-	wg.Wait()
-	for _, i := range serialIdx {
-		c := runVariant(selected[i])
-		cases[i] = c
-		if c.Passed {
-			fmt.Printf("%s %s killed (%.2fs)\n", c.Variant, c.ExpectedFailedAssertion, c.ElapsedSeconds)
-		}
-	}
-
-	killedCount := 0
-	var firstErr string
+		cases[i] = row
+	})
+	killedCount, firstErr := 0, ""
 	for _, c := range cases {
-		if c.Passed {
+		if c["passed"].(bool) {
 			killedCount++
 		} else if firstErr == "" {
-			firstErr = c.Error
+			firstErr, _ = c["error"].(string)
 		}
 	}
-	allPassed := len(cases) == len(selected) && killedCount == len(selected)
-	report := map[string]any{
-		"schemaVersion":     1,
-		"executionIdentity": ciIdentity(),
-		"buildRole":         "ablations",
-		"sourceCommit":      currentSourceCommit(root),
-		"variantCount":      len(cases),
-		"killedCount":       killedCount,
-		"cases":             cases,
-		"elapsedSeconds":    time.Since(started).Seconds(),
-		"passed":            allPassed,
-	}
-	if firstErr != "" {
-		report["error"] = firstErr
-	}
-	_ = writeJSONFile(filepath.Join(outDir, "report.json"), report)
-	summary, _ := json.Marshal(map[string]any{"passed": allPassed, "variants": len(cases), "killed": killedCount, "error": firstErr})
-	fmt.Println(string(summary))
-	if !allPassed {
-		return fmt.Errorf("ablation failed (%d/%d killed): %s", killedCount, len(cases), firstErr)
-	}
-	return nil
+	allPassed, report := killedCount == len(selected), baseReport(root, "ablations")
+	report["variantCount"], report["killedCount"], report["cases"], report["elapsedSeconds"] = len(cases), killedCount, cases, time.Since(started).Seconds()
+	finishReport(outDir, report, map[string]any{"passed": allPassed, "variants": len(cases), "killed": killedCount, "error": firstErr}, allPassed, firstErr, fmt.Sprintf("ablation (%d/%d killed)", killedCount, len(cases)))
 }

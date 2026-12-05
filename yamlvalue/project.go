@@ -1,6 +1,4 @@
-// Package yamlvalue projects a lossless YAML view into bounded effective values
-// and source provenance. Product identity, versions, schemas and editing policy
-// remain with the caller.
+// Package yamlvalue projects a lossless YAML view into bounded effective values and source provenance.
 package yamlvalue
 
 import (
@@ -18,77 +16,136 @@ import (
 
 const maxProjectionNodes = 100000
 
-// Options bounds graph work without conflating it with a caller's aggregate
-// logical-result budget. MaxNodes applies to expanded non-alias nodes; zero
-// admits ordinary documents but no alias/merge graph. MaxVisits, when positive,
-// additionally counts alias visits and ordinary syntax nodes.
-type Options struct {
-	MaxNodes           int
-	MaxVisits          int
-	RejectExplicitTags bool
-	// Fields requests independently known root string fields, including when
-	// projection fails elsewhere. These partial hints never establish that the
-	// complete document is valid and must not replace handling the returned error.
-	Fields []string
-}
+type (
+	Options struct {
+		MaxNodes, MaxVisits int
+		RejectExplicitTags  bool
+		Fields              []string
+	}
+	Result struct {
+		Value               any
+		Origin              *Origin
+		Nodes, LogicalNodes int
+		Shared              map[source.Span]bool
+		Fields              map[string]string
+	}
+	Error  struct{ Code, Message string }
+	Origin struct {
+		Node, Key yamlview.Node
+		Kind      string
+		Children  map[string]*Origin
+	}
+	bailErr struct{ err error }
+)
 
-type Result struct {
-	Value  any
-	Origin *Origin
-	// Nodes charges expansion work, LogicalNodes charges the resulting effective
-	// value; both are zero for ordinary documents. The caller owns aggregate limits.
-	Nodes, LogicalNodes int
-	Shared              map[source.Span]bool
-	Fields              map[string]string
+func (e *Error) Error() string   { return e.Message }
+func projErr(msg string) error   { return &Error{"YAML_PROJECTION_INCOMPLETE", msg} }
+func budgetErr(msg string) error { return &Error{"INPUT_BUDGET_EXCEEDED", msg} }
+func isMergeKey(n *yamlv3.Node) bool {
+	return n.Kind == yamlv3.ScalarNode && n.Value == "<<" && n.Tag == "!!merge"
 }
-
-type Error struct{ Code, Message string }
-
-func visitFailure(limit int) error {
-	return &Error{"INPUT_BUDGET_EXCEEDED", fmt.Sprintf("alias expansion exceeds %d nodes", limit)}
+func bail(err error) {
+	if err != nil {
+		panic(bailErr{err})
+	}
 }
-func parseFailure(err error) error {
-	message := err.Error()
-	if _, tail, found := strings.Cut(message, "unknown anchor '"); found {
-		if name, _, ok := strings.Cut(tail, "'"); ok {
-			return projectionFailure("unknown alias " + name)
+func bailIf(cond bool, err error) {
+	if cond {
+		panic(bailErr{err})
+	}
+}
+func (origin *Origin) At(parts []string) Origin {
+	if origin == nil {
+		return Origin{}
+	}
+	cur, kind, site := origin, origin.Kind, origin.Node
+	for _, part := range parts {
+		child, ok := cur.Children[part]
+		if !ok {
+			break
+		}
+		if cur = child; kind == "derived" {
+			continue
+		}
+		if cur.Kind == "derived" {
+			kind, site = "derived", cur.Node
+		} else if cur.Kind == "ambiguous" {
+			kind = "ambiguous"
+		} else if kind == "exact" {
+			site = cur.Node
 		}
 	}
-	return projectionFailure("YAML cannot be projected without ambiguity: " + message)
+	res := *cur
+	if res.Kind = kind; kind == "derived" {
+		res.Node = site
+	}
+	return res
 }
-
-// CST spans can start at the first key after indentation. Include only actual
-// whitespace on that same source line so subsequent lines keep their alignment.
+func Shared(anchors map[source.Span]bool, span source.Span) bool {
+	for p := range anchors {
+		if span.Start >= p.Start && span.End <= p.End {
+			return true
+		}
+	}
+	return false
+}
+func logicalNodes(value any) int {
+	count := 1
+	switch v := value.(type) {
+	case map[string]any:
+		for _, c := range v {
+			count += 1 + logicalNodes(c)
+		}
+	case []any:
+		for _, c := range v {
+			count += logicalNodes(c)
+		}
+	}
+	return count
+}
+func oversizedScalar(n yamlview.Node) bool {
+	if len(n.Raw()) <= 1024*1024 {
+		return false
+	}
+	if n.Kind() == yamlview.Scalar {
+		return true
+	}
+	for _, m := range n.Members() {
+		if oversizedScalar(m.Key) || oversizedScalar(m.Value) {
+			return true
+		}
+	}
+	for _, c := range n.Elements() {
+		if oversizedScalar(c) {
+			return true
+		}
+	}
+	return false
+}
 func documentText(snapshot source.Snapshot, span source.Span) (string, error) {
 	if _, err := snapshot.Slice(span); err != nil {
 		return "", err
 	}
-	lineStart := strings.LastIndexByte(snapshot.Text()[:span.Start], '\n') + 1
-	if strings.Trim(snapshot.Text()[lineStart:span.Start], " \t\r") == "" {
-		span.Start = lineStart
+	if ls := strings.LastIndexByte(snapshot.Text()[:span.Start], '\n') + 1; strings.Trim(snapshot.Text()[ls:span.Start], " \t\r") == "" {
+		span.Start = ls
 	}
 	return snapshot.Slice(span)
 }
-
-// Match the pinned YAML decoder's merge-key recognition before alias decoding.
-func isMergeKey(n *yamlv3.Node) bool {
-	return n.Kind == yamlv3.ScalarNode && n.Value == "<<" && n.Tag == "!!merge"
+func decodeJSONNumber(data []byte) (any, error) {
+	var value any
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&value); err != nil {
+		return nil, projErr(err.Error())
+	}
+	return value, nil
 }
-
-func (e *Error) Error() string { return e.Message }
-func projectionFailure(message string) error {
-	return &Error{"YAML_PROJECTION_INCOMPLETE", message}
-}
-
-// Project materializes one document with bounded alias/merge expansion. The
-// short-lived YAML node graph is discarded before returning. No files, schemas,
-// CRD identities or long-lived caches are owned by this package.
 func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Document, options Options) (out Result, err error) {
 	if options.MaxNodes < 0 || options.MaxVisits < 0 {
 		return Result{}, fmt.Errorf("yamlvalue: limits must not be negative")
 	}
 	if !doc.Complete() {
-		return Result{}, projectionFailure("incomplete YAML document")
+		return Result{}, projErr("incomplete YAML document")
 	}
 	span, err := doc.ContentSpan(snapshot)
 	if err != nil {
@@ -98,12 +155,11 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 	if err != nil {
 		return Result{}, err
 	}
-	syntax := doc.Root()
-	allowance := options.MaxNodes
-	var tree yamlv3.Node
-	if err := ctx.Err(); err != nil {
+	if err = ctx.Err(); err != nil {
 		return Result{}, err
 	}
+	syntax, allowance := doc.Root(), options.MaxNodes
+	var tree yamlv3.Node
 	defer func() {
 		if ctx.Err() != nil || len(options.Fields) == 0 {
 			return
@@ -112,8 +168,8 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 			out.Fields = map[string]string{}
 			root, _ := out.Value.(map[string]any)
 			for _, key := range options.Fields {
-				if value, ok := root[key].(string); ok {
-					out.Fields[key] = value
+				if v, ok := root[key].(string); ok {
+					out.Fields[key] = v
 				}
 			}
 			return
@@ -128,136 +184,98 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 			out.Fields = selectedFields(ctx, root, options.Fields)
 		}
 	}()
-	if err := yamlv3.Unmarshal([]byte(raw), &tree); err != nil {
-		return Result{}, parseFailure(err)
+	defer func() {
+		if r := recover(); r != nil {
+			if be, ok := r.(bailErr); ok {
+				out, err = Result{}, be.err
+			} else {
+				panic(r)
+			}
+		}
+	}()
+	if uerr := yamlv3.Unmarshal([]byte(raw), &tree); uerr != nil {
+		if _, tail, ok := strings.Cut(uerr.Error(), "unknown anchor '"); ok {
+			if name, _, ok := strings.Cut(tail, "'"); ok {
+				bail(projErr("unknown alias " + name))
+			}
+		}
+		bail(projErr("YAML cannot be projected without ambiguity: " + uerr.Error()))
 	}
-	if err := ctx.Err(); err != nil {
-		return Result{}, err
-	}
-	if len(tree.Content) != 1 {
-		return Result{}, projectionFailure("Expected one YAML document")
-	}
-	if oversizedScalar(syntax) {
-		return Result{}, &Error{"INPUT_BUDGET_EXCEEDED", "scalar exceeds 1 MiB limit"}
-	}
+	bail(ctx.Err())
+	bailIf(len(tree.Content) != 1, projErr("Expected one YAML document"))
+	bailIf(oversizedScalar(syntax), budgetErr("scalar exceeds 1 MiB limit"))
 	var scalarValues map[*yamlv3.Node]any
-	scalar := func(n *yamlv3.Node) (any, error) {
-		if value, ok := scalarValues[n]; ok {
-			return value, nil
+	scalar := func(n *yamlv3.Node) any {
+		if v, ok := scalarValues[n]; ok {
+			return v
 		}
-		value, err := strictScalar(n)
-		if err != nil {
-			return nil, err
-		}
+		v, serr := strictScalar(n)
+		bail(serr)
 		if scalarValues == nil {
 			scalarValues = map[*yamlv3.Node]any{}
 		}
-		scalarValues[n] = value
-		return value, nil
+		scalarValues[n] = v
+		return v
 	}
-	// Preserve the existing strict scalar/JSON path for ordinary documents.
-	// Alias and merge graphs alone need value-path provenance and expansion.
-	var graph bool
-	// yaml.v3 does not mark a nonspecific ! tag as TaggedStyle. Its
-	// decoded value also omits anchor and tag properties. Require the
-	// original decoder input to rule those properties out before using
-	// the plain mapping-key proof below.
 	plainKeys := !strings.ContainsAny(raw, "!&")
-	syntaxNodes := 0
-	var inspect func(*yamlv3.Node) error
-	inspect = func(n *yamlv3.Node) error {
+	graph, syntaxNodes := false, 0
+	var inspect func(*yamlv3.Node)
+	inspect = func(n *yamlv3.Node) {
 		syntaxNodes++
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if options.RejectExplicitTags && n.Style&yamlv3.TaggedStyle != 0 {
-			return projectionFailure("explicit YAML tag is not evaluated")
-		}
-		if n.Kind == yamlv3.AliasNode || n.Tag == "!!merge" {
-			graph = true
-		}
-		if n.Tag != "" && !strings.HasPrefix(n.LongTag(), "tag:yaml.org,2002:") {
-			return projectionFailure("Custom YAML tags cannot be projected safely")
-		}
-		if n.Kind == yamlv3.ScalarNode && len(n.Value) > 1024*1024 {
-			return &Error{"INPUT_BUDGET_EXCEEDED", "scalar exceeds 1 MiB limit"}
-		}
+		bail(ctx.Err())
+		bailIf(options.RejectExplicitTags && n.Style&yamlv3.TaggedStyle != 0, projErr("explicit YAML tag is not evaluated"))
+		graph = graph || n.Kind == yamlv3.AliasNode || n.Tag == "!!merge"
+		bailIf(n.Tag != "" && !strings.HasPrefix(n.LongTag(), "tag:yaml.org,2002:"), projErr("Custom YAML tags cannot be projected safely"))
+		bailIf(n.Kind == yamlv3.ScalarNode && len(n.Value) > 1024*1024, budgetErr("scalar exceeds 1 MiB limit"))
 		var keys map[string]bool
 		if n.Kind == yamlv3.MappingNode && len(n.Content) > 2 {
 			keys = make(map[string]bool, len(n.Content)/2)
 		}
-		for i, child := range n.Content {
-			if n.Kind == yamlv3.MappingNode && i%2 == 0 && child.Tag != "!!merge" && child.Kind != yamlv3.AliasNode {
-				if child.Kind != yamlv3.ScalarNode {
-					return projectionFailure("Only string mapping keys are supported")
-				}
+		for i, c := range n.Content {
+			if n.Kind == yamlv3.MappingNode && i%2 == 0 && c.Tag != "!!merge" && c.Kind != yamlv3.AliasNode {
+				bailIf(c.Kind != yamlv3.ScalarNode, projErr("Only string mapping keys are supported"))
 				name, ok := "", false
 				if plainKeys {
-					name, ok = plainIdentifierKey(child)
+					name, ok = plainIdentifierKey(c)
 				}
 				if !ok {
-					key, err := scalar(child)
-					if err != nil {
-						return err
-					}
-					name, ok = key.(string)
-					if !ok {
-						return projectionFailure("Only string mapping keys are supported")
-					}
+					name, ok = scalar(c).(string)
+					bailIf(!ok, projErr("Only string mapping keys are supported"))
 				}
 				if keys != nil {
-					if keys[name] {
-						return projectionFailure("duplicate mapping key " + name)
-					}
+					bailIf(keys[name], projErr("duplicate mapping key "+name))
 					keys[name] = true
 				}
 			}
-			if err := inspect(child); err != nil {
-				return err
-			}
+			inspect(c)
 		}
-		return nil
 	}
-	if err := inspect(tree.Content[0]); err != nil {
-		return Result{}, err
-	}
+	inspect(tree.Content[0])
 	if !graph {
-		if options.MaxVisits > 0 && syntaxNodes > options.MaxVisits {
-			return Result{}, visitFailure(options.MaxVisits)
+		bailIf(options.MaxVisits > 0 && syntaxNodes > options.MaxVisits, budgetErr(fmt.Sprintf("alias expansion exceeds %d nodes", options.MaxVisits)))
+		data, yerr := yaml.YAMLToJSONStrict([]byte(raw))
+		if yerr != nil {
+			bail(projErr("YAML cannot be projected without ambiguity: " + yerr.Error()))
 		}
-		data, err := yaml.YAMLToJSONStrict([]byte(raw))
-		if err != nil {
-			return Result{}, projectionFailure("YAML cannot be projected without ambiguity: " + err.Error())
-		}
-		var value any
-		decoder := json.NewDecoder(bytes.NewReader(data))
-		decoder.UseNumber()
-		if err = decoder.Decode(&value); err != nil {
-			return Result{}, projectionFailure(err.Error())
-		}
+		value, derr := decodeJSONNumber(data)
+		bail(derr)
 		return Result{Value: value}, ctx.Err()
 	}
-	nodes := map[*yamlv3.Node]yamlview.Node{}
-	shared := map[*yamlv3.Node]bool{}
+	nodes, shared := map[*yamlv3.Node]yamlview.Node{}, map[*yamlv3.Node]bool{}
 	var bind func(*yamlv3.Node, yamlview.Node)
 	bind = func(n *yamlv3.Node, s yamlview.Node) {
 		nodes[n] = s
-		if n.Kind == yamlv3.AliasNode {
+		switch n.Kind {
+		case yamlv3.AliasNode:
 			shared[n.Alias] = true
-			return
-		}
-		if n.Kind == yamlv3.MappingNode {
-			members := s.Members()
-			for i := 0; i+1 < len(n.Content) && i/2 < len(members); i += 2 {
-				bind(n.Content[i], members[i/2].Key)
-				bind(n.Content[i+1], members[i/2].Value)
+		case yamlv3.MappingNode:
+			for i, ms := 0, s.Members(); i+1 < len(n.Content) && i/2 < len(ms); i += 2 {
+				bind(n.Content[i], ms[i/2].Key)
+				bind(n.Content[i+1], ms[i/2].Value)
 			}
-		} else if n.Kind == yamlv3.SequenceNode {
-			elements := s.Elements()
-			for i, child := range n.Content {
-				if i < len(elements) {
-					bind(child, elements[i])
-				}
+		case yamlv3.SequenceNode:
+			for i, els := 0, s.Elements(); i < len(n.Content) && i < len(els); i++ {
+				bind(n.Content[i], els[i])
 			}
 		}
 	}
@@ -266,48 +284,35 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 	for node := range shared {
 		sharedSpans[nodes[node].Span()] = true
 	}
-	remaining := allowance
-	visits := 0
-	visit := func() error {
+	remaining, visits, active := allowance, 0, map[*yamlv3.Node]bool{}
+	step := func(nodeCost bool) {
 		visits++
-		if options.MaxVisits > 0 && visits > options.MaxVisits {
-			return visitFailure(options.MaxVisits)
+		bailIf(options.MaxVisits > 0 && visits > options.MaxVisits, budgetErr(fmt.Sprintf("alias expansion exceeds %d nodes", options.MaxVisits)))
+		if nodeCost {
+			remaining--
+			bailIf(remaining < 0, budgetErr("expanded YAML exceeds 100,000 nodes"))
 		}
-		return nil
 	}
-	active := map[*yamlv3.Node]bool{}
-	var walk func(*yamlv3.Node, int) (any, *Origin, error)
-	walk = func(n *yamlv3.Node, depth int) (any, *Origin, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		if n == nil {
-			return nil, nil, projectionFailure("Unresolved YAML alias")
-		}
-		if depth > 256 {
-			return nil, nil, &Error{"INPUT_BUDGET_EXCEEDED", "expanded YAML depth exceeds 256"}
-		}
-		if active[n] {
-			return nil, nil, projectionFailure("Recursive YAML aliases cannot be projected")
-		}
+	type mergeSrc struct {
+		m map[string]any
+		o *Origin
+		s yamlview.Node
+	}
+	var walk func(*yamlv3.Node, int) (any, *Origin)
+	walk = func(n *yamlv3.Node, depth int) (any, *Origin) {
+		bail(ctx.Err())
+		bailIf(n == nil, projErr("Unresolved YAML alias"))
+		bailIf(depth > 256, budgetErr("expanded YAML depth exceeds 256"))
+		bailIf(active[n], projErr("Recursive YAML aliases cannot be projected"))
 		active[n] = true
 		defer delete(active, n)
-		if err := visit(); err != nil {
-			return nil, nil, err
-		}
+		step(n.Kind != yamlv3.AliasNode)
 		if n.Kind == yamlv3.AliasNode {
-			value, origin, err := walk(n.Alias, depth)
-			if err != nil {
-				return nil, nil, err
-			}
+			value, origin := walk(n.Alias, depth)
 			copy := *origin
 			copy.Node = nodes[n]
 			copy.Kind = "derived"
-			return value, &copy, nil
-		}
-		remaining--
-		if remaining < 0 {
-			return nil, nil, &Error{"INPUT_BUDGET_EXCEEDED", "expanded YAML exceeds 100,000 nodes"}
+			return value, &copy
 		}
 		origin := &Origin{Node: nodes[n], Kind: "exact"}
 		if shared[n] {
@@ -315,117 +320,74 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 		}
 		switch n.Kind {
 		case yamlv3.ScalarNode:
-			value, err := scalar(n)
-			return value, origin, err
+			return scalar(n), origin
 		case yamlv3.SequenceNode:
-			if n.Tag != "!!seq" {
-				return nil, nil, projectionFailure("Unsupported sequence tag")
-			}
-			values := make([]any, 0, len(n.Content))
+			bailIf(n.Tag != "!!seq", projErr("Unsupported sequence tag"))
+			vals := make([]any, 0, len(n.Content))
 			origin.Children = map[string]*Origin{}
-			for i, child := range n.Content {
-				v, o, err := walk(child, depth+1)
-				if err != nil {
-					return nil, nil, err
-				}
-				values = append(values, v)
-				origin.Children[fmt.Sprint(i)] = o
+			for i, c := range n.Content {
+				v, o := walk(c, depth+1)
+				vals, origin.Children[fmt.Sprint(i)] = append(vals, v), o
 			}
-			return values, origin, nil
+			return vals, origin
 		case yamlv3.MappingNode:
-			if n.Tag != "!!map" && n.Tag != "!!set" {
-				return nil, nil, projectionFailure("Unsupported mapping tag")
-			}
-			values := map[string]any{}
+			bailIf(n.Tag != "!!map" && n.Tag != "!!set", projErr("Unsupported mapping tag"))
+			vals := map[string]any{}
 			origin.Children = map[string]*Origin{}
 			var merge *yamlv3.Node
 			for i := 0; i+1 < len(n.Content); i += 2 {
-				key, value := n.Content[i], n.Content[i+1]
+				key, val := n.Content[i], n.Content[i+1]
 				if isMergeKey(key) {
-					if err := visit(); err != nil {
-						return nil, nil, err
-					}
-					remaining--
-					if remaining < 0 {
-						return nil, nil, &Error{"INPUT_BUDGET_EXCEEDED", "expanded YAML exceeds 100,000 nodes"}
-					}
-					if merge != nil {
-						return nil, nil, projectionFailure("Duplicate merge directives are ambiguous")
-					}
-					merge = value
+					step(true)
+					bailIf(merge != nil, projErr("Duplicate merge directives are ambiguous"))
+					merge = val
 					continue
 				}
-				k, ko, err := walk(key, depth+1)
-				if err != nil {
-					return nil, nil, err
-				}
+				k, ko := walk(key, depth+1)
 				name, ok := k.(string)
-				if !ok {
-					return nil, nil, projectionFailure("Only string mapping keys are supported")
-				}
-				if _, exists := values[name]; exists {
-					return nil, nil, projectionFailure("duplicate mapping key " + name)
-				}
-				v, o, err := walk(value, depth+1)
-				if err != nil {
-					return nil, nil, err
-				}
+				bailIf(!ok, projErr("Only string mapping keys are supported"))
+				_, exists := vals[name]
+				bailIf(exists, projErr("duplicate mapping key "+name))
+				v, o := walk(val, depth+1)
 				o.Key = nodes[key]
 				if ko.Kind != "exact" {
-					o.Kind = ko.Kind
-					o.Node = ko.Node
+					o.Kind, o.Node = ko.Kind, ko.Node
 				}
-				values[name] = v
-				origin.Children[name] = o
+				vals[name], origin.Children[name] = v, o
 			}
 			if merge != nil {
-				v, o, err := walk(merge, depth+1)
-				if err != nil {
-					return nil, nil, err
-				}
-				var maps []map[string]any
-				var origins []*Origin
-				var sites []yamlview.Node
+				v, o := walk(merge, depth+1)
+				var srcs []mergeSrc
 				if m, ok := v.(map[string]any); ok {
-					maps = append(maps, m)
-					origins = append(origins, o)
-					sites = append(sites, nodes[merge])
+					srcs = []mergeSrc{{m, o, nodes[merge]}}
 				} else if seq, ok := v.([]any); ok {
 					for i, item := range seq {
 						m, ok := item.(map[string]any)
-						if !ok {
-							return nil, nil, projectionFailure("Merge sequence members must be mappings")
-						}
-						maps = append(maps, m)
-						origins = append(origins, o.Children[fmt.Sprint(i)])
+						bailIf(!ok, projErr("Merge sequence members must be mappings"))
 						site := nodes[merge]
 						if merge.Kind == yamlv3.SequenceNode {
 							site = nodes[merge.Content[i]]
 						}
-						sites = append(sites, site)
+						srcs = append(srcs, mergeSrc{m, o.Children[fmt.Sprint(i)], site})
 					}
 				} else {
-					return nil, nil, projectionFailure("Merge value must be a mapping or mapping sequence")
+					bail(projErr("Merge value must be a mapping or mapping sequence"))
 				}
-				// Explicit entries already exist. Earlier merge maps win over later maps.
-				for i, m := range maps {
-					for name, value := range m {
-						if _, exists := values[name]; exists {
-							continue
+				for _, src := range srcs {
+					for name, val := range src.m {
+						if _, exists := vals[name]; !exists {
+							ch := *src.o.Children[name]
+							ch.Kind, ch.Node, ch.Key = "derived", src.s, src.s
+							vals[name], origin.Children[name] = val, &ch
 						}
-						values[name] = value
-						child := *origins[i].Children[name]
-						child.Kind = "derived"
-						child.Node = sites[i]
-						child.Key = sites[i]
-						origin.Children[name] = &child
 					}
 				}
 			}
-			return values, origin, nil
+			return vals, origin
 		}
-		return nil, nil, projectionFailure("Unsupported YAML node")
+		bail(projErr("Unsupported YAML node"))
+		return nil, nil
 	}
-	value, origin, err := walk(tree.Content[0], 0)
-	return Result{Value: value, Origin: origin, Nodes: allowance - remaining, LogicalNodes: logicalNodes(value), Shared: sharedSpans}, err
+	value, origin := walk(tree.Content[0], 0)
+	return Result{Value: value, Origin: origin, Nodes: allowance - remaining, LogicalNodes: logicalNodes(value), Shared: sharedSpans}, nil
 }

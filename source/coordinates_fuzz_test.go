@@ -1,11 +1,12 @@
 package source_test
 
 import (
-	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"strings"
 	"testing"
 	"unicode/utf16"
 	"unicode/utf8"
+
+	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 )
 
 func FuzzCoordinates(f *testing.F) {
@@ -26,30 +27,22 @@ func FuzzCoordinates(f *testing.F) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for offset := 0; offset <= len(text); offset++ {
-			// UTF-8 prefix validity independently identifies rune boundaries;
-			// the LF byte of CRLF is excluded by the public coordinate contract.
-			valid := utf8.ValidString(text[:offset]) && !(offset > 0 && offset < len(text) && text[offset-1] == '\r' && text[offset] == '\n')
-			p, e := s.Position(offset)
+		for off := 0; off <= len(text); off++ {
+			valid := utf8.ValidString(text[:off]) && !(off > 0 && off < len(text) && text[off-1] == '\r' && text[off] == '\n')
+			p, e := s.Position(off)
 			if !valid {
 				if e == nil {
-					t.Fatalf("invalid boundary %d accepted", offset)
+					t.Fatalf("invalid boundary %d accepted", off)
 				}
 				continue
 			}
-			if e != nil {
-				t.Fatalf("valid boundary %d rejected: %v", offset, e)
-			}
-			// Split the prefix into logical lines and count encoded UTF-16 units.
-			// This oracle does not call either coordinate conversion function.
-			lines := strings.Split(text[:offset], "\n")
+			lines := strings.Split(text[:off], "\n")
 			want := source.Position{Line: uint32(len(lines) - 1), UTF16Column: uint32(len(utf16.Encode([]rune(lines[len(lines)-1]))))}
-			if p != want {
-				t.Fatalf("position %d: got %v, want %v", offset, p, want)
+			if e != nil || p != want {
+				t.Fatalf("position %d: got %v err=%v want %v", off, p, e, want)
 			}
-			got, e := s.Offset(p)
-			if e != nil || got != offset {
-				t.Fatalf("round trip %d -> %v -> %d: %v", offset, p, got, e)
+			if got, e := s.Offset(p); e != nil || got != off {
+				t.Fatalf("round trip %d -> %v -> %d: %v", off, p, got, e)
 			}
 		}
 	})

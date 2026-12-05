@@ -19,7 +19,7 @@ workspaces. See [architecture.md](architecture.md) for package ownership and
   visits separately, releases the read lock every 128 visits, matches and sorts
   outside the lock, checks context cancellation, and rejects results if the
   queried scope generation changes.
-- **Regression**: [`tests/consumer/index_context.go`](../tests/consumer/index_context.go),
+- **Regression**: [`tests/consumer/index.go`](../tests/consumer/index.go),
   `go test -race -count=1 ./index`, and ablations `index-query-budget`,
   `index-query-files`, and `index-query-scope`.
 
@@ -31,7 +31,7 @@ workspaces. See [architecture.md](architecture.md) for package ownership and
   blurred ownership boundaries.
 - **Defense**: [`index.Facts`](../index/types.go) stores flat symbols and
   references and accepts reference-only files directly.
-- **Regression**: reference-only cases in [`tests/consumer/relations.go`](../tests/consumer/relations.go).
+- **Regression**: reference-only cases in [`tests/consumer/index.go`](../tests/consumer/index.go).
 
 ## Helper Functions Alone Do Not Eliminate Duplicate Lifecycle State
 
@@ -44,9 +44,8 @@ workspaces. See [architecture.md](architecture.md) for package ownership and
   notifications, `Membership` owns scan-pass reconciliation state,
   `Documents.OpenBytes` tracks open buffer bytes, and `Index.Reuse` restores
   same-scope summaries without re-copying.
-- **Regression**: [`tests/consumer/workqueue.go`](../tests/consumer/workqueue.go),
-  [`tests/consumer/reuse.go`](../tests/consumer/reuse.go), and
-  [`tests/consumer/workspace.go`](../tests/consumer/workspace.go).
+- **Regression**: [`tests/consumer/workspace.go`](../tests/consumer/workspace.go) and
+  [`tests/consumer/index.go`](../tests/consumer/index.go).
 
 ## Simpler Code Can Silently Break Allocation or Priority Bounds
 
@@ -60,8 +59,7 @@ workspaces. See [architecture.md](architecture.md) for package ownership and
   plus paused cursor in [`workspace/scanner.go`](../workspace/scanner.go), and
   per-tier linked queues in [`workspace/queue.go`](../workspace/queue.go).
 - **Regression**: [`tests/consumer/index.go`](../tests/consumer/index.go),
-  [`tests/consumer/workspace.go`](../tests/consumer/workspace.go),
-  [`tests/consumer/coordination.go`](../tests/consumer/coordination.go), and
+  [`tests/consumer/workspace.go`](../tests/consumer/workspace.go), and
   `devtool consumer-stage --stage probes`.
 
 ## Native Callback Handles Can Pin Caller Contexts After Close
@@ -73,8 +71,7 @@ workspaces. See [architecture.md](architecture.md) for package ownership and
   uses plain `Parse` with 10 ms native timeout slices across two OS-thread
   workers, checking cancellation between slices and releasing native resources
   before returning.
-- **Regression**: [`tests/consumer/retention.go`](../tests/consumer/retention.go),
-  [`tests/consumer/resume.go`](../tests/consumer/resume.go), and ablations
+- **Regression**: [`tests/consumer/main.go`](../tests/consumer/main.go) and ablations
   `retention` and `resources`.
 
 ## Fixed Scanner Serialization Buffers Must Check Every Write
@@ -85,7 +82,7 @@ workspaces. See [architecture.md](architecture.md) for package ownership and
 - **Defense**: Local LEB128 bounded-scanner patch documented in
   [`yamlview/internal/parser/grammar/README.md`](../yamlview/internal/parser/grammar/README.md),
   paired with the 256-level semantic depth guard.
-- **Regression**: [`tests/consumer/budget.go`](../tests/consumer/budget.go) and
+- **Regression**: [`tests/consumer/main.go`](../tests/consumer/main.go) and
   the `budget` ablation.
 
 ## Short Substring Summaries Can Pin Full Source Buffers
@@ -123,7 +120,7 @@ workspaces. See [architecture.md](architecture.md) for package ownership and
 - **Defense**: `yamlvalue` classifies origins as `exact`, `derived`, or
   `ambiguous` and exposes shared anchor spans so consumers avoid unsafe scalar
   edits.
-- **Regression**: [`tests/consumer/yamlvalue.go`](../tests/consumer/yamlvalue.go)
+- **Regression**: [`tests/consumer/main.go`](../tests/consumer/main.go)
   and the `yamlvalue-origin` ablation.
 
 ## Schema Queries Must Reuse the Active Compiled Validator Graph
@@ -133,7 +130,7 @@ workspaces. See [architecture.md](architecture.md) for package ownership and
 - **Root cause**: Two schema interpreters drifted in edge semantics.
 - **Defense**: `schemaquery` queries the caller's compiled `jsonschema/v6`
   graph directly and validates finite candidates with the same validator.
-- **Regression**: [`tests/consumer/schemaquery.go`](../tests/consumer/schemaquery.go)
+- **Regression**: [`tests/consumer/main.go`](../tests/consumer/main.go)
   and the `schemaquery-validation` ablation.
 
 ## Truncating Before Filtering Drops Relevant Candidates
@@ -143,7 +140,7 @@ workspaces. See [architecture.md](architecture.md) for package ownership and
 - **Root cause**: Applying the result cap prior to prefix filtering.
 - **Defense**: `SymbolsWithPrefix` and `SymbolsWithPrefixContext` filter by
   consumer-encoded key prefix before applying the result limit.
-- **Regression**: [`tests/consumer/index_prefix.go`](../tests/consumer/index_prefix.go)
+- **Regression**: [`tests/consumer/index.go`](../tests/consumer/index.go)
   and the `index-prefix` ablation.
 
 ## Correct Spans Still Need Bounded Repeated-Decode Cost
@@ -156,7 +153,7 @@ workspaces. See [architecture.md](architecture.md) for package ownership and
 - **Defense**: `Document.ContentSpan` omits only confirmed trailing ASCII
   printable comments with safe gaps and preserves full spans for tabs,
   non-ASCII bytes, and illegal control characters.
-- **Regression**: [`tests/consumer/yamlvalue_comments.go`](../tests/consumer/yamlvalue_comments.go)
+- **Regression**: [`tests/consumer/main.go`](../tests/consumer/main.go)
   and ablations `yamlvalue-comment-input`, `yamlvalue-comment-characters`, and
   `yamlvalue-comment-tabs`.
 

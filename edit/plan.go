@@ -1,76 +1,56 @@
-// Package edit validates text replacement plans without reading or writing files.
-// It does not decide whether a proposed edit is semantically appropriate.
+// Package edit validates and applies atomic same-snapshot text replacement plans.
 package edit
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 )
 
-type Replacement struct {
-	Span         source.Span
-	ExpectedText string
-	NewText      string
-}
+type (
+	Replacement struct {
+		Span                  source.Span
+		ExpectedText, NewText string
+	}
+	Plan struct {
+		BaseRevision source.Revision
+		Replacements []Replacement
+	}
+)
 
-type Plan struct {
-	BaseRevision source.Revision
-	Replacements []Replacement
-}
-
-// Apply validates every replacement against base, then applies replacements in
-// reverse byte order. Caller-owned slices and base remain unchanged on success
-// and failure. An insertion on a replacement boundary is allowed; an insertion
-// inside a replaced range and multiple insertions at one offset are rejected.
 func Apply(base source.Snapshot, next source.Revision, p Plan) (source.Snapshot, error) {
-	if p.BaseRevision != base.Revision() {
-		return source.Snapshot{}, fmt.Errorf("edit: base revision %d does not match snapshot revision %d", p.BaseRevision, base.Revision())
+	if p.BaseRevision != base.Revision() || next <= base.Revision() {
+		return source.Snapshot{}, fmt.Errorf("edit: invalid revision transition")
 	}
-	if next <= base.Revision() {
-		return source.Snapshot{}, fmt.Errorf("edit: next revision %d must exceed base revision %d", next, base.Revision())
-	}
-	replacements := append([]Replacement(nil), p.Replacements...)
-	for i, r := range replacements {
+	rs := append([]Replacement(nil), p.Replacements...)
+	for i, r := range rs {
 		text, err := base.Slice(r.Span)
 		if err != nil {
 			return source.Snapshot{}, fmt.Errorf("edit: replacement %d: %w", i, err)
 		}
-		if text != r.ExpectedText {
-			return source.Snapshot{}, fmt.Errorf("edit: replacement %d: original text does not match", i)
-		}
-		if !utf8.ValidString(r.NewText) {
-			return source.Snapshot{}, fmt.Errorf("edit: replacement %d: invalid UTF-8", i)
+		if text != r.ExpectedText || !utf8.ValidString(r.NewText) {
+			return source.Snapshot{}, fmt.Errorf("edit: replacement %d invalid", i)
 		}
 	}
-	sort.Slice(replacements, func(i, j int) bool {
-		a, b := replacements[i].Span, replacements[j].Span
-		if a.Start != b.Start {
-			return a.Start < b.Start
-		}
-		return a.End < b.End
+	slices.SortFunc(rs, func(a, b Replacement) int {
+		return cmp.Or(cmp.Compare(a.Span.Start, b.Span.Start), cmp.Compare(a.Span.End, b.Span.End))
 	})
-	for i := 1; i < len(replacements); i++ {
-		a, b := replacements[i-1].Span, replacements[i].Span
-		if b.Start < a.End || (a.Start == a.End && b.Start == b.End && a.Start == b.Start) {
-			return source.Snapshot{}, fmt.Errorf("edit: replacements [%d,%d) and [%d,%d) overlap or insert at the same offset", a.Start, a.End, b.Start, b.End)
+	for i := 1; i < len(rs); i++ {
+		if a, b := rs[i-1].Span, rs[i].Span; b.Start < a.End || (a.Start == a.End && b.Start == b.End && a.Start == b.Start) {
+			return source.Snapshot{}, fmt.Errorf("edit: overlapping replacements")
 		}
 	}
 	text := base.Text()
-	if len(replacements) == 0 {
+	if len(rs) == 0 {
 		return source.New(base.URI(), next, text)
 	}
-	size := len(text)
-	for _, r := range replacements {
-		size += len(r.NewText) - (r.Span.End - r.Span.Start)
-	}
 	var b strings.Builder
-	b.Grow(size)
 	cursor := 0
-	for _, r := range replacements {
+	for _, r := range rs {
 		b.WriteString(text[cursor:r.Span.Start])
 		b.WriteString(r.NewText)
 		cursor = r.Span.End
