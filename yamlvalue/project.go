@@ -111,13 +111,14 @@ func oversizedScalar(n yamlview.Node) bool {
 	if n.Kind() == yamlview.Scalar {
 		return true
 	}
-	for _, m := range n.Members() {
+	for i := range n.MemberCount() {
+		m := n.MemberAt(i)
 		if oversizedScalar(m.Key) || oversizedScalar(m.Value) {
 			return true
 		}
 	}
-	for _, c := range n.Elements() {
-		if oversizedScalar(c) {
+	for i := range n.ElementCount() {
+		if oversizedScalar(n.ElementAt(i)) {
 			return true
 		}
 	}
@@ -162,7 +163,11 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 	syntax, allowance := doc.Root(), options.MaxNodes
 	plainKeys := !strings.ContainsAny(raw, "!&")
 	if plainKeys && !oversizedScalar(syntax) {
-		if val, ok, ferr := fastProjectOrdinary(ctx, raw, options.MaxVisits); ok {
+		rawStart := span.Start
+		if ls := strings.LastIndexByte(snapshot.Text()[:span.Start], '\n') + 1; strings.Trim(snapshot.Text()[ls:span.Start], " \t\r") == "" {
+			rawStart = ls
+		}
+		if val, ok, ferr := fastProjectFromView(ctx, raw, rawStart, syntax, options.MaxVisits); ok {
 			if ferr != nil {
 				return Result{}, ferr
 			}
@@ -292,13 +297,14 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 		case yamlv3.AliasNode:
 			shared[n.Alias] = true
 		case yamlv3.MappingNode:
-			for i, ms := 0, s.Members(); i+1 < len(n.Content) && i/2 < len(ms); i += 2 {
-				bind(n.Content[i], ms[i/2].Key)
-				bind(n.Content[i+1], ms[i/2].Value)
+			for i, cnt := 0, s.MemberCount(); i+1 < len(n.Content) && i/2 < cnt; i += 2 {
+				m := s.MemberAt(i / 2)
+				bind(n.Content[i], m.Key)
+				bind(n.Content[i+1], m.Value)
 			}
 		case yamlv3.SequenceNode:
-			for i, els := 0, s.Elements(); i < len(n.Content) && i < len(els); i++ {
-				bind(n.Content[i], els[i])
+			for i, cnt := 0, s.ElementCount(); i < len(n.Content) && i < cnt; i++ {
+				bind(n.Content[i], s.ElementAt(i))
 			}
 		}
 	}

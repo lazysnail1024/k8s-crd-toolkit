@@ -4,11 +4,43 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/lazysnail1024/k8s-crd-toolkit/source"
+	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
 	"sigs.k8s.io/yaml"
 )
+
+func projectFastForTest(ctx context.Context, text string) (any, string, bool, error) {
+	snap, err := source.New("file:///test.yaml", 1, text)
+	if err != nil {
+		return nil, "", false, err
+	}
+	v, err := yamlview.Parse(ctx, snap)
+	if err != nil || len(v.Documents()) != 1 || !v.Documents()[0].Complete() {
+		return nil, "", false, nil
+	}
+	doc := v.Documents()[0]
+	span, err := doc.ContentSpan(snap)
+	if err != nil {
+		return nil, "", false, err
+	}
+	raw, err := documentText(snap, span)
+	if err != nil {
+		return nil, "", false, err
+	}
+	if strings.ContainsAny(raw, "!&") {
+		return nil, raw, false, nil
+	}
+	rawStart := span.Start
+	if ls := strings.LastIndexByte(snap.Text()[:span.Start], '\n') + 1; strings.Trim(snap.Text()[ls:span.Start], " \t\r") == "" {
+		rawStart = ls
+	}
+	val, ok, err := fastProjectFromView(ctx, raw, rawStart, doc.Root(), 0)
+	return val, raw, ok, err
+}
 
 func TestFastProjectMatchesStrictYAML(t *testing.T) {
 	ctx := context.Background()
@@ -30,6 +62,7 @@ func TestFastProjectMatchesStrictYAML(t *testing.T) {
 		{"crlf", "a: 1\r\nb: [x, y]\r\n", true},
 		{"doc-marker", "---\na: 1\nb: 2\n", true},
 		{"unicode", "caf\u00e9: \U0001f600\n", true},
+		{"cjk", "desc: \u4e2d\u6587\u6ce8\u91ca\n# \u4e2d\u6587\nname: ok\n", true},
 		// Must fall back cleanly:
 		{"date-key", "2001-12-14: value\n", false},
 		{"float", "pi: 3.14\n", false},
@@ -44,7 +77,7 @@ func TestFastProjectMatchesStrictYAML(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, ok, err := fastProjectOrdinary(ctx, tc.raw, 0)
+			got, docRaw, ok, err := projectFastForTest(ctx, tc.raw)
 			if err != nil {
 				t.Fatalf("unexpected err: %v", err)
 			}
@@ -54,7 +87,7 @@ func TestFastProjectMatchesStrictYAML(t *testing.T) {
 			if !ok {
 				return
 			}
-			data, yerr := yaml.YAMLToJSONStrict([]byte(tc.raw))
+			data, yerr := yaml.YAMLToJSONStrict([]byte(docRaw))
 			if yerr != nil {
 				t.Fatalf("fastProject succeeded but YAMLToJSONStrict failed: %v", yerr)
 			}
@@ -85,22 +118,22 @@ func FuzzFastProjectMatchesStrictYAML(f *testing.F) {
 		if len(raw) > 1024 || !utf8.ValidString(raw) {
 			t.Skip()
 		}
-		got, ok, err := fastProjectOrdinary(context.Background(), raw, 0)
+		got, docRaw, ok, err := projectFastForTest(context.Background(), raw)
 		if err != nil || !ok {
 			return
 		}
-		data, yerr := yaml.YAMLToJSONStrict([]byte(raw))
+		data, yerr := yaml.YAMLToJSONStrict([]byte(docRaw))
 		if yerr != nil {
-			t.Fatalf("fastProject succeeded on %q but YAMLToJSONStrict failed: %v", raw, yerr)
+			t.Fatalf("fastProject succeeded on %q (docRaw=%q) but YAMLToJSONStrict failed: %v", raw, docRaw, yerr)
 		}
 		want, derr := decodeJSONNumber(data)
 		if derr != nil {
-			t.Fatalf("decodeJSONNumber failed on %q: %v", raw, derr)
+			t.Fatalf("decodeJSONNumber failed on %q: %v", docRaw, derr)
 		}
 		if !reflect.DeepEqual(got, want) {
 			gb, _ := json.Marshal(got)
 			wb, _ := json.Marshal(want)
-			t.Fatalf("mismatch on %q:\n  got:  %s\n  want: %s", raw, gb, wb)
+			t.Fatalf("mismatch on %q (docRaw=%q):\n  got:  %s\n  want: %s", raw, docRaw, gb, wb)
 		}
 	})
 }

@@ -13,9 +13,11 @@ A reusable Go core library for building static-analysis tools and Language Serve
 | Package | Input -> Output | Guarantees & Boundaries |
 | --- | --- | --- |
 | `source` | URI, revision, UTF-8 text -> immutable `Snapshot` | Exact UTF-8 byte spans <-> UTF-16 positions, CRLF/BOM preservation, atomic sequential changes; zero I/O. |
-| `yamlview` | `context.Context`, `Snapshot` -> multi-document `View` | Fault-tolerant Tree-sitter YAML CST preserving duplicate keys, aliases, damage flags, and syntax issues; 5 MiB / 256 depth / 2,000 doc hard limits; 10 ms cancellable native slices. |
-| `yamlvalue` | Single-document `View`, `Snapshot`, budget -> effective values | Bounded alias/merge projection classifying every value origin as `exact`, `derived`, or `ambiguous`, plus shared-anchor spans so callers avoid unsafe edits. |
-| `schemaquery` | Compiled `jsonschema/v6` graph, path, value -> metadata & candidates | Stateless bounded queries (`Lookup`, `Values`, `AllowsKey`, `Type`, `SelectShapes`) re-validating finite candidates against the caller's active validator. |
+| `yamlview` | `context.Context`, `Snapshot` -> multi-document `View` | Fault-tolerant Tree-sitter YAML CST preserving duplicate keys, aliases, damage flags, and syntax issues, with zero-allocation indexed child accessors (`MemberCount`/`MemberAt`/`ElementCount`/`ElementAt`); 5 MiB / 256 depth / 2,000 doc hard limits; 10 ms cancellable native slices. |
+| `yamlvalue` | Single-document `View`, `Snapshot`, budget -> effective values | Direct CST projection for ordinary documents and bounded alias/merge projection classifying every value origin as `exact`, `derived`, or `ambiguous`, plus shared-anchor spans so callers avoid unsafe edits. |
+| `schemaquery` | Compiled `jsonschema/v6` graph, path, value -> metadata & candidates | Bounded queries (`Lookup`, `Values`, `AllowsKey`, `Type`, `Properties`, pointer-grouped `SelectShapes`) plus immutable `Prepared` / `Cursor` incremental stepping without re-traversing from root. |
+| `schemacompile` | Raw JSON Schema bytes -> `*jsonschema.Schema` | Single-pass Draft 2020-12 compiler with slab allocation and intra-/cross-document `$defs` pointer deduplication (`Compile`, `Cache`), falling back transparently to `jsonschema/v6`. |
+| `schemavalidate` | Compiled `*jsonschema.Schema`, value -> bool / error | Zero-allocation fast boolean validation (`Valid`, `ValidMemo`, `Validate`, `ValidateMemo`) with cross-branch subtree memoization (`Memo`) and transparent fallback to `(*jsonschema.Schema).Validate`. |
 | `edit` | Base `Snapshot`, next revision, `Plan` -> verified `Snapshot` | Validates base revision, UTF-8 boundaries, `ExpectedText`, and non-overlap before applying replacements in one linear pass; never writes disk. |
 | `index` | URI, scope, revision, `Facts` -> queries & affected URIs | Single-use tickets (`Begin`/`Commit`/`Reuse`/`Remove`), cloned strings (no source buffer pinning), and cancellable, lock-releasing, work-bounded `SymbolsWithPrefixContext`. |
 | `workspace` | Open buffers, read tickets, roots -> scheduled work & candidates | Authoritative `Documents`, weighted `8:4:1` `Queue`/`WorkQueue`, scan-pass `Membership`, and resumable symlink-safe `Scanner` (read-only directory enumeration). |
@@ -58,11 +60,11 @@ func main() {
 }
 ```
 
-Requires **Go 1.27.3**, `CGO_ENABLED=1`, and a native C compiler (for the embedded Tree-sitter YAML grammar). Exact public signatures, cancellation semantics, and budgets are specified in [CONTRACT.md](CONTRACT.md) (current contract `toolkit-design-6`, release `v0.0.1-alpha.3`).
+Requires **Go 1.27.3**, `CGO_ENABLED=1`, and a native C compiler (for the embedded Tree-sitter YAML grammar; a pure-Go fallback builds with `CGO_ENABLED=0` or `-tags purego`). Exact public signatures, cancellation semantics, and budgets are specified in [CONTRACT.md](CONTRACT.md) (current contract `toolkit-design-7`, release `v0.0.1-alpha.4`).
 
 ## Design Guarantees
 
-- **Strict library isolation (AST-enforced in CI):** none of the seven public packages import `net/*`, `os/exec`, LSP libraries, or product-specific tokens; no public package calls filesystem-writing OS APIs; only `workspace/scanner*.go` performs read-only directory traversal.
+- **Strict library isolation (AST-enforced in CI):** none of the nine public packages import `net/*`, `os/exec`, LSP libraries, or product-specific tokens; no public package calls filesystem-writing OS APIs; only `workspace/scanner*.go` performs read-only directory traversal.
 - **Bounded native execution:** `yamlview` lazily starts at most two private OS-thread-pinned parser workers, slices native parsing in 10 ms increments, honors cancellation cleanly, and retains zero caller text or contexts when idle.
 - **Verified across 5 native platforms:** CI runs independent native Go module consumers and fuzz seeds on Linux amd64/arm64, macOS amd64/arm64, and Windows amd64, plus Linux `-race` checks, 35 behavior ablations, offline empty-cache delivery, property checks, Go mutation fuzzing, and pinned downstream LSP suites.
 
@@ -79,9 +81,9 @@ Each consumer pins an immutable module version and hash-checked contract snapsho
 
 ## Documentation & License
 
-- [Public API contract (`toolkit-design-6`)](CONTRACT.md)
+- [Public API contract (`toolkit-design-7`)](CONTRACT.md)
 - [Contributor build, lint & test guide](DEVELOPMENT.md)
-- [Release notes (`v0.0.1-alpha.3`)](RELEASE_NOTES.md)
+- [Release notes (`v0.0.1-alpha.4`)](RELEASE_NOTES.md)
 - [Embedded YAML grammar provenance & bounded-scanner patch](yamlview/internal/parser/grammar/README.md)
 
 First-party code and documentation are licensed under [MIT](LICENSE). Third-party Go dependencies (`go-tree-sitter`, `jsonschema/v6`, `yaml.v3`, `sigs.k8s.io/yaml`) and the embedded `tree-sitter-yaml` grammar retain their upstream licenses.

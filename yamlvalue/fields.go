@@ -59,7 +59,7 @@ func resolveYAML11Plain(text string) (any, bool) {
 		}
 		return text, true
 	case '-':
-		if len(text) == 1 || (text[1] != '.' && (text[1] < '0' || text[1] > '9')) {
+		if len(text) == 1 || (text[1] != '.' && text[1] != '_' && (text[1] < '0' || text[1] > '9')) {
 			return text, true
 		}
 		if isSimpleDecimalInt(text) {
@@ -225,13 +225,14 @@ func recoverFields(ctx context.Context, raw string, syntax yamlview.Node) *yamlv
 				seen[name], names, nodes = true, append(names, name), nodes+1
 			}
 		}
-		for _, m := range n.Members() {
+		for i := range n.MemberCount() {
+			m := n.MemberAt(i)
 			if !collect(m.Key, depth+1) || !collect(m.Value, depth+1) {
 				return false
 			}
 		}
-		for _, c := range n.Elements() {
-			if !collect(c, depth+1) {
+		for i := range n.ElementCount() {
+			if !collect(n.ElementAt(i), depth+1) {
 				return false
 			}
 		}

@@ -144,7 +144,7 @@ func cmdLintRepo(args []string) {
 		}
 	}
 
-	// 4. Domain isolation & side-effect boundary across the 7 public library packages.
+	// 4. Domain isolation & side-effect boundary across the 9 public library packages.
 	fset := token.NewFileSet()
 	for _, pkgDir := range runtimeDirs {
 		walkRoot := filepath.Join(root, pkgDir)

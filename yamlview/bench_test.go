@@ -36,3 +36,30 @@ func BenchmarkParse2000Keys(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkTraverseReadOnly2000(b *testing.B) {
+	var sb strings.Builder
+	for i := range 2000 {
+		fmt.Fprintf(&sb, "key_%04d: [a, b, c]\n", i)
+	}
+	snap, _ := source.New("file:///big.yaml", 1, sb.String())
+	v, err := Parse(context.Background(), snap)
+	if err != nil {
+		b.Fatal(err)
+	}
+	root := v.Documents()[0].Root()
+	b.ReportAllocs()
+	for b.Loop() {
+		total := 0
+		for i := range root.MemberCount() {
+			m := root.MemberAt(i)
+			total += len(m.Key.Raw())
+			for j := range m.Value.ElementCount() {
+				total += len(m.Value.ElementAt(j).Raw())
+			}
+		}
+		if total == 0 {
+			b.Fatal("empty")
+		}
+	}
+}
