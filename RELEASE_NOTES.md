@@ -1,38 +1,41 @@
-# k8s-crd-toolkit v0.0.1-alpha.4
+# k8s-crd-toolkit v0.0.1-alpha.5
 
-The public alpha tag named by `VERSION` is delivered as a **Go module source dependency**; it contains no standalone executable. This tag uses the `toolkit-design-7` contract (backward compatible with all `toolkit-design-6` declarations). This file describes the scope of the tag; for the current implementation on `main`, see the [README](README.md) and the [public contract](CONTRACT.md).
+The public alpha tag named by `VERSION` is delivered as a **Go module source dependency**; it contains no standalone executable. This tag uses the `toolkit-design-8` contract (backward compatible with all `toolkit-design-6` and `toolkit-design-7` declarations). This file describes the scope of the tag; for the current implementation on `main`, see the [README](README.md) and the [public contract](CONTRACT.md).
 
 ## Capabilities
 
 - Immutable source snapshots, UTF-8/UTF-16 coordinate conversion, and validated sequential and same-snapshot edits.
 - Fault-tolerant multi-document YAML structure with original source spans and zero-allocation read-only child accessors; direct CST projection for ordinary documents and bounded alias/merge projection with provenance.
-- High-speed Draft 2020-12 JSON Schema compilation with `$defs` pointer deduplication (`schemacompile`), zero-allocation validation with cross-branch subtree memoization (`schemavalidate`), and bounded incremental/batched editor queries (`schemaquery`).
+- Single-pass Draft 2020-12 JSON Schema compilation with exact `jsonschema/v6` JSON Pointer `Location`s, optional prefix-indexed inline subtree deduplication, decoded-value compilation (`CompileValue`), and offline Draft 2020-12 fallback (`schemacompile`).
+- Zero-allocation JSON Schema validation with cross-branch subtree memoization (`schemavalidate`) and bounded stateless, batched, and incremental cursor queries (`schemaquery`).
 - Incremental definition/reference summaries, cancellable work-bounded symbol queries, stale-result rejection and dependency invalidation.
 - Authoritative open buffers, bounded work queues, batched directory discovery and reconciliation after a complete scan.
 
-## Changes since v0.0.1-alpha.3
+## Changes since v0.0.1-alpha.4
 
-### Public API additions (`toolkit-design-7`)
+### Public API additions (`toolkit-design-8`)
 
-All existing `toolkit-design-6` declarations, input/work/depth budgets, cancellation semantics, and module dependencies (`go.mod` / `go.sum`) remain unchanged:
+All existing `toolkit-design-6` and `toolkit-design-7` declarations, input/work/depth budgets, cancellation semantics, and module dependencies (`go.mod` / `go.sum`) remain unchanged:
 
-- `yamlview`: added zero-allocation indexed child accessors `MemberCount()`, `MemberAt(int)`, `ElementCount()`, and `ElementAt(int)` on `Node` alongside unchanged slice-copying `Members()` / `Elements()`.
-- `schemaquery`: added concurrency-safe read-only graph pre-indexing (`Prepare(root) *Prepared`), immutable incremental stepping (`Cursor` with `Root`, `At`, `StepProperty`, `StepItem`, `AllowsKey`, `Type`, `Properties`, `Nodes`, `Ambiguous`, `Empty`), and single-pass batched property aggregation (`Properties`, `PropertyInfo`).
-- `schemacompile` (new public package): added single-pass Draft 2020-12 raw JSON Schema compilation (`Compile`, `Cache`, `NewCache`, `(*Cache).Compile`) with slab allocation, leaf singletons, and intra-/cross-document `$defs` pointer deduplication, falling back transparently to `jsonschema.NewCompiler()`.
-- `schemavalidate` (new public package): added zero-allocation boolean validation (`Valid`, `ValidMemo`, `Validate`, `ValidateMemo`) and per-call cross-branch subtree memoization (`Memo`, `NewMemo`, `(*Memo).Reset`), falling back transparently to `(*jsonschema.Schema).Validate`.
+- `schemacompile`:
+  - Added `Options{DeduplicateSubtrees bool}`, `CompileWithOptions`, and `(*Cache).CompileWithOptions` to let callers opt into single-pass prefix-indexed inline subtree deduplication on flattened multi-megabyte CRD schemas without `$defs` (retaining first-occurrence JSON Pointer `Location`s and never collapsing distinct extension annotations).
+  - Added `CompileValue(url string, doc any)` and `(*Cache).CompileValue(url string, doc any)` to compile caller-decoded JSON Schema values (`bool` or `map[string]any`) directly with exact `jsonschema/v6` JSON Pointer `Location`s.
 
-### Performance and internal improvements
+### Performance and correctness fixes
 
-- `yamlvalue`: replaced the duplicate standalone YAML lexer in `fastproject.go` with direct CST projection from `yamlview.Document` (`fastProjectFromView`) using the new zero-allocation child accessors, and fixed YAML 1.1 plain-integer handling for `-_0` edge cases.
+- `schemacompile`:
+  - Replaced multi-pass `scanValue` / `forEachObjectField` scanning with a true single-pass forward-cursor recursive-descent parser and deferred `#/$defs/` reference patching, eliminating `O(depth * N)` re-scanning on deeply nested schemas.
+  - Added zero-copy slicing over an immutable source copy for unescaped keys/descriptions, a hand-written RFC 8259 string unescaper (with UTF-16 surrogate pair and invalid UTF-8 handling matching `encoding/json`), direct JSON value parsing for `const`/`default`/`examples`, adaptive slab sizing, single-type and small-integer/small-rational singletons, and a bounded small-enum cache.
+  - Added chunked zero-`unsafe` `Location` slab allocation and zero-`net/url` RFC 6901 + RFC 3986 path-segment pointer escaping so default `Compile` and `CompileValue` match `jsonschema.NewCompiler()` `Location` strings byte-for-byte on every reachable node.
+  - Configured fallback compilation (`fallbackCompile` / `fallbackCompileValue`) with `DefaultDraft(jsonschema.Draft2020)` and an offline `URLLoader` that rejects all external network and filesystem schema loads.
+  - Scoped `Cache` subtree sharing to `$defs` with isolated per-definition string clones on cache miss so cached definitions never pin parent schema buffers.
 - `schemaquery`:
-  - Rewrote multi-branch `SelectShapes` using 64-branch `uint64` bitmask pointer grouping, stack-seeded reusable scratch storage, uniform `Items2020` array shortcuts, and zero-allocation small-integer index formatting (`smallInts`), eliminating repeated traversal of shared `$defs` subtrees (~26x faster on 25-branch auto schemas).
-  - Enabled lazy compatibility, finiteness, path-check, and type-mask memoization plus `schemavalidate.ValidMemo` across multi-branch `anyOf`/`oneOf` queries, while keeping single-branch and 2-way `oneOf` paths free of hash-map allocations (`Type`: 0 allocs/op).
-  - Added single-branch stack-inline fast paths in `Cursor` (`StepProperty`, `StepItem`, `AllowsKey`, `Type`: 0 allocs/op after shared `$defs` collapse; ~37x faster and ~589x fewer allocations than repeated root `Lookup` on 500-object 25-branch scans).
-- Updated `tools/devtool` (`runtimeDirs`) so `schemacompile` and `schemavalidate` are included in content snapshots, offline delivery archives, and AST-enforced domain isolation checks (`lint-repo`).
+  - Fixed multi-branch stateless `Lookup` / `Type` / `AllowsKey` allocation regression by replacing unconditional heap `compatCache`/`finiteCache`/`seen` map allocations with 32-slot stack-inline deduplication buffers and leaf `finite()` fast paths (~142x less memory on 500-object 25-branch stateless lookups; ~552x less memory on separate field completions).
+  - Eliminated multi-branch `Cursor` expansion churn by widening stack branch buffers to 32, adding read-only zero-copy `Cursor` slice views, adding a `isPureSingleUnion` fast path that avoids `multiSlab` merging on pure union roots, avoiding unnecessary `compatCache` allocations without nested unions, and eliminating stack-buffer heap escapes in `setRaw`/`setRes` (25-branch small-doc cursor walk reduced from 41 allocs / 9.4 KB to 3 allocs / 1.2 KB).
 
 ### Verification
 
-- Verified with Go 1.27.3 across `go vet`, `tools/devtool` unit tests, `lint-repo` (9 public packages), full `-race` unit and consumer suites, pure-Go (`CGO_ENABLED=0` and `-tags purego`) builds, deterministic fuzz seeds, independent `native-consumer` contract inventory, offline `delivery`, Go mutation fuzzing, and all 35 registered behavior ablations.
+- Verified with Go 1.27.3 across `go vet`, `tools/devtool` unit tests, `lint-repo` (9 public packages, zero `net/*` imports), full `-race` unit and consumer stages, pure-Go (`CGO_ENABLED=0` and `-tags purego`) builds, 5.6M differential `schemacompile` fuzz executions checking exact `Location` and validation equivalence, and all 35 registered behavior ablations.
 
 ## Integration requirements and boundaries
 
@@ -44,6 +47,6 @@ All existing `toolkit-design-6` declarations, input/work/depth budgets, cancella
 
 ## Relationship between releases and ongoing development
 
-Published tags and releases keep their original contents. Later changes on `main` do not enter `v0.0.1-alpha.4`, and they do not claim that newer tests were run against this tag. The release workflow creates a release only after full main-branch acceptance, only while the accepted commit is still the remote `main`, and only when the tag is unused; existing releases are never overwritten.
+Published tags and releases keep their original contents. Later changes on `main` do not enter `v0.0.1-alpha.5`, and they do not claim that newer tests were run against this tag. The release workflow creates a release only after full main-branch acceptance, only while the accepted commit is still the remote `main`, and only when the tag is unused; existing releases are never overwritten.
 
 A new version must update `VERSION` and this file explicitly and run the current acceptance process in [DEVELOPMENT.md](DEVELOPMENT.md). This project is still alpha; the public interface is not yet stable.

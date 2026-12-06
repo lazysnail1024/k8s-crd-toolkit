@@ -23,14 +23,38 @@ type (
 		s       *jsonschema.Schema
 		pathLen int
 	}
+	seenSet struct {
+		buf [32]compatKey
+		n   int
+		m   map[compatKey]bool
+	}
+	checkMemoEntry struct {
+		key compatKey
+		res bool
+	}
+	checkMemo struct {
+		buf [32]checkMemoEntry
+		n   int
+		m   map[compatKey]bool
+	}
+	typeMemoEntry struct {
+		key  compatKey
+		mask uint8
+		ok   bool
+	}
+	typeMemo struct {
+		buf [32]typeMemoEntry
+		n   int
+		m   map[compatKey]typeCacheEntry
+	}
 	walk struct {
 		ctx              context.Context
 		remaining, depth int
 		err              error
 		compatCache      map[compatKey]bool
 		finiteCache      map[*jsonschema.Schema]bool
-		checkCache       map[compatKey]bool
-		typesCache       map[compatKey]typeCacheEntry
+		checkCache       checkMemo
+		typesCache       typeMemo
 		valMemo          *schemavalidate.Memo
 		shapeScratch     []shapeGroup
 	}
@@ -163,12 +187,125 @@ func (w *walk) validates(s *jsonschema.Schema, value any) bool {
 	return valid
 }
 
+func (s *seenSet) checkAndAdd(k compatKey) bool {
+	if s.m != nil {
+		if s.m[k] {
+			return true
+		}
+		s.m[k] = true
+		return false
+	}
+	for i := range s.n {
+		if s.buf[i] == k {
+			return true
+		}
+	}
+	if s.n < len(s.buf) {
+		s.buf[s.n] = k
+		s.n++
+		return false
+	}
+	s.m = make(map[compatKey]bool, 64)
+	for i := range s.buf {
+		s.m[s.buf[i]] = true
+	}
+	s.m[k] = true
+	return false
+}
+
+func (c *checkMemo) clear() {
+	c.n = 0
+	if c.m != nil {
+		clear(c.m)
+	}
+}
+
+func (c *checkMemo) get(k compatKey) (bool, bool) {
+	if c.m != nil {
+		res, ok := c.m[k]
+		return res, ok
+	}
+	for i := range c.n {
+		if c.buf[i].key == k {
+			return c.buf[i].res, true
+		}
+	}
+	return false, false
+}
+
+func (c *checkMemo) set(k compatKey, res bool) {
+	if c.m != nil {
+		c.m[k] = res
+		return
+	}
+	for i := range c.n {
+		if c.buf[i].key == k {
+			c.buf[i].res = res
+			return
+		}
+	}
+	if c.n < len(c.buf) {
+		c.buf[c.n] = checkMemoEntry{key: k, res: res}
+		c.n++
+		return
+	}
+	c.m = make(map[compatKey]bool, 64)
+	for i := range c.buf {
+		c.m[c.buf[i].key] = c.buf[i].res
+	}
+	c.m[k] = res
+}
+
+func (t *typeMemo) clear() {
+	t.n = 0
+	if t.m != nil {
+		clear(t.m)
+	}
+}
+
+func (t *typeMemo) get(k compatKey) (uint8, bool, bool) {
+	if t.m != nil {
+		e, ok := t.m[k]
+		return e.mask, e.ok, ok
+	}
+	for i := range t.n {
+		if t.buf[i].key == k {
+			return t.buf[i].mask, t.buf[i].ok, true
+		}
+	}
+	return 0, false, false
+}
+
+func (t *typeMemo) set(k compatKey, mask uint8, ok bool) {
+	if t.m != nil {
+		t.m[k] = typeCacheEntry{mask: mask, ok: ok}
+		return
+	}
+	for i := range t.n {
+		if t.buf[i].key == k {
+			t.buf[i].mask = mask
+			t.buf[i].ok = ok
+			return
+		}
+	}
+	if t.n < len(t.buf) {
+		t.buf[t.n] = typeMemoEntry{key: k, mask: mask, ok: ok}
+		t.n++
+		return
+	}
+	t.m = make(map[compatKey]typeCacheEntry, 64)
+	for i := range t.buf {
+		t.m[t.buf[i].key] = typeCacheEntry{mask: t.buf[i].mask, ok: t.buf[i].ok}
+	}
+	t.m[k] = typeCacheEntry{mask: mask, ok: ok}
+}
+
 func Lookup(ctx context.Context, root *jsonschema.Schema, path []string, value any, limits Limits) (Result, error) {
 	w := newWalk(ctx, limits)
 	var ns []*jsonschema.Schema
 	amb := false
-	var seen map[compatKey]bool
-	w.nodes(root, path, value, 0, &ns, &amb, &seen)
+	var seen seenSet
+	w.nodes(root, path, value, 0, &ns, &amb, &seen, false, false)
 	if err := w.finish(); err != nil {
 		return Result{}, err
 	}
@@ -197,8 +334,8 @@ func Values(ctx context.Context, root *jsonschema.Schema, path []string, value a
 	w := newWalk(ctx, limits)
 	var nodes []*jsonschema.Schema
 	amb := false
-	var seen map[compatKey]bool
-	w.nodes(root, path, value, 0, &nodes, &amb, &seen)
+	var seen seenSet
+	w.nodes(root, path, value, 0, &nodes, &amb, &seen, false, false)
 	if err := w.finish(); err != nil {
 		return nil, err
 	}
@@ -262,10 +399,8 @@ func Values(ctx context.Context, root *jsonschema.Schema, path []string, value a
 		}
 		out := make([]any, 0, len(strs))
 		for _, name := range strs {
-			if w.checkCache != nil {
-				clear(w.checkCache)
-			}
-			if w.checkPath(root, path, value, name, true, 0) {
+			w.checkCache.clear()
+			if w.checkPath(root, path, value, name, true, 0, false, false) {
 				out = append(out, name)
 			}
 			if w.err != nil {
@@ -315,10 +450,8 @@ func Values(ctx context.Context, root *jsonschema.Schema, path []string, value a
 	}
 	out := make([]any, 0, len(ordered))
 	for _, entry := range ordered {
-		if w.checkCache != nil {
-			clear(w.checkCache)
-		}
-		if w.checkPath(root, path, value, entry.val, true, 0) {
+		w.checkCache.clear()
+		if w.checkPath(root, path, value, entry.val, true, 0, false, false) {
 			out = append(out, entry.val)
 		}
 		if w.err != nil {
@@ -333,7 +466,7 @@ func Values(ctx context.Context, root *jsonschema.Schema, path []string, value a
 
 func AllowsKey(ctx context.Context, root *jsonschema.Schema, path []string, value any, limits Limits) (bool, error) {
 	w := newWalk(ctx, limits)
-	ok := w.checkPath(root, path, value, nil, false, 0)
+	ok := w.checkPath(root, path, value, nil, false, 0, false, false)
 	if err := w.finish(); err != nil {
 		return false, err
 	}
@@ -342,7 +475,7 @@ func AllowsKey(ctx context.Context, root *jsonschema.Schema, path []string, valu
 
 func Type(ctx context.Context, root *jsonschema.Schema, path []string, value any, limits Limits) (string, error) {
 	w := newWalk(ctx, limits)
-	mask, ok := w.types(root, path, value, 0)
+	mask, ok := w.types(root, path, value, 0, false, false)
 	if err := w.finish(); err != nil {
 		return "", err
 	}
@@ -569,9 +702,6 @@ func (w *walk) compatibleUncached(s *jsonschema.Schema, path []string, value any
 		}
 	}
 	if len(s.AnyOf) > 0 {
-		if len(s.AnyOf) > 2 {
-			w.enableCaches()
-		}
 		matched := false
 		for _, c := range s.AnyOf {
 			if w.compatible(c, path, value, depth+1) {
@@ -587,9 +717,6 @@ func (w *walk) compatibleUncached(s *jsonschema.Schema, path []string, value any
 		}
 	}
 	if len(s.OneOf) > 0 {
-		if len(s.OneOf) > 2 {
-			w.enableCaches()
-		}
 		matched := false
 		for _, c := range s.OneOf {
 			if w.compatible(c, path, value, depth+1) {
@@ -611,18 +738,22 @@ func (w *walk) finite(s *jsonschema.Schema, depth int) bool {
 	if s == nil {
 		return false
 	}
+	if !w.visit(depth) {
+		return false
+	}
+	if s.Const != nil || s.Enum != nil {
+		return true
+	}
+	if s.Ref == nil && len(s.AllOf) == 0 && len(s.AnyOf) == 0 && len(s.OneOf) == 0 {
+		return false
+	}
 	if w.finiteCache != nil {
 		if res, ok := w.finiteCache[s]; ok {
 			return res
 		}
 	}
-	if !w.visit(depth) {
-		return false
-	}
-	res := false
-	if s.Const != nil || s.Enum != nil || w.finite(s.Ref, depth+1) {
-		res = w.err == nil
-	} else {
+	res := w.finite(s.Ref, depth+1)
+	if !res && w.err == nil {
 		for _, c := range s.AllOf {
 			if w.finite(c, depth+1) {
 				res = w.err == nil
@@ -661,33 +792,37 @@ func (w *walk) finite(s *jsonschema.Schema, depth int) bool {
 	return res
 }
 
-func (w *walk) nodes(s *jsonschema.Schema, path []string, value any, depth int, out *[]*jsonschema.Schema, amb *bool, seen *map[compatKey]bool) {
+func isSimpleRefWrapper(s *jsonschema.Schema) bool {
+	return s.Ref != nil && len(s.Properties) == 0 && s.AdditionalProperties == nil &&
+		s.Items2020 == nil && s.Items == nil && len(s.PrefixItems) == 0 &&
+		len(s.AllOf) == 0 && len(s.AnyOf) == 0 && len(s.OneOf) == 0
+}
+
+func (w *walk) nodes(s *jsonschema.Schema, path []string, value any, depth int, out *[]*jsonschema.Schema, amb *bool, seen *seenSet, inUnion, isDirectBranch bool) {
 	if !w.inspect(s, depth, true) {
 		return
 	}
-	if *seen != nil {
-		k := compatKey{s, len(path)}
-		if (*seen)[k] {
+	if inUnion && !isDirectBranch && !isSimpleRefWrapper(s) {
+		if seen.checkAndAdd(compatKey{s, len(path)}) {
 			return
 		}
-		(*seen)[k] = true
 	}
 	if len(path) == 0 {
 		*out = append(*out, s)
 	} else if c := child(s, path[0], value); c != nil {
-		w.nodes(c, path[1:], member(value, path[0]), depth+1, out, amb, seen)
+		w.nodes(c, path[1:], member(value, path[0]), depth+1, out, amb, seen, inUnion, false)
 		if w.err != nil {
 			return
 		}
 	}
 	if s.Ref != nil {
-		w.nodes(s.Ref, path, value, depth+1, out, amb, seen)
+		w.nodes(s.Ref, path, value, depth+1, out, amb, seen, inUnion, false)
 		if w.err != nil {
 			return
 		}
 	}
 	for _, c := range s.AllOf {
-		w.nodes(c, path, value, depth+1, out, amb, seen)
+		w.nodes(c, path, value, depth+1, out, amb, seen, inUnion, false)
 		if w.err != nil {
 			return
 		}
@@ -700,13 +835,7 @@ func (w *walk) nodes(s *jsonschema.Schema, path []string, value any, depth int, 
 		if len(branches) == 0 {
 			continue
 		}
-		if len(branches) > 2 {
-			w.enableCaches()
-			if *seen == nil {
-				*seen = make(map[compatKey]bool, 16)
-			}
-		}
-		var stackBuf [8]*jsonschema.Schema
+		var stackBuf [32]*jsonschema.Schema
 		poss := stackBuf[:0]
 		for _, c := range branches {
 			if w.compatible(c, path, value, depth+1) {
@@ -719,8 +848,12 @@ func (w *walk) nodes(s *jsonschema.Schema, path []string, value any, depth int, 
 		if len(poss) > 1 {
 			*amb = true
 		}
-		for _, c := range poss {
-			w.nodes(c, path, value, depth+1, out, amb, seen)
+		nextUnion := inUnion || len(poss) > 1
+		for i, c := range poss {
+			if i > 0 && slices.Contains(poss[:i], c) {
+				continue
+			}
+			w.nodes(c, path, value, depth+1, out, amb, seen, nextUnion, true)
 			if w.err != nil {
 				return
 			}
@@ -728,23 +861,24 @@ func (w *walk) nodes(s *jsonschema.Schema, path []string, value any, depth int, 
 	}
 }
 
-func (w *walk) checkPath(s *jsonschema.Schema, path []string, value, cand any, hasCand bool, depth int) bool {
+func (w *walk) checkPath(s *jsonschema.Schema, path []string, value, cand any, hasCand bool, depth int, inUnion, isDirectBranch bool) bool {
 	if !w.inspect(s, depth, true) {
 		return false
 	}
-	if w.checkCache != nil {
-		if res, ok := w.checkCache[compatKey{s, len(path)}]; ok {
+	cacheable := inUnion && !isDirectBranch && !isSimpleRefWrapper(s)
+	if cacheable {
+		if res, ok := w.checkCache.get(compatKey{s, len(path)}); ok {
 			return res
 		}
 	}
-	res := w.checkPathUncached(s, path, value, cand, hasCand, depth)
-	if w.err == nil && w.checkCache != nil {
-		w.checkCache[compatKey{s, len(path)}] = res
+	res := w.checkPathUncached(s, path, value, cand, hasCand, depth, inUnion)
+	if w.err == nil && cacheable {
+		w.checkCache.set(compatKey{s, len(path)}, res)
 	}
 	return res
 }
 
-func (w *walk) checkPathUncached(s *jsonschema.Schema, path []string, value, cand any, hasCand bool, depth int) bool {
+func (w *walk) checkPathUncached(s *jsonschema.Schema, path []string, value, cand any, hasCand bool, depth int, inUnion bool) bool {
 	if hasCand {
 		if len(path) == 0 {
 			return w.validates(s, cand)
@@ -757,41 +891,33 @@ func (w *walk) checkPathUncached(s *jsonschema.Schema, path []string, value, can
 	}
 	if len(path) > 0 {
 		if c := child(s, path[0], value); c != nil {
-			if !w.checkPath(c, path[1:], member(value, path[0]), cand, hasCand, depth+1) {
+			if !w.checkPath(c, path[1:], member(value, path[0]), cand, hasCand, depth+1, inUnion, false) {
 				return false
 			}
 		} else if closedAddl(s) {
 			return false
 		}
 	}
-	if s.Ref != nil && !w.checkPath(s.Ref, path, value, cand, hasCand, depth+1) {
+	if s.Ref != nil && !w.checkPath(s.Ref, path, value, cand, hasCand, depth+1, inUnion, false) {
 		return false
 	}
 	for _, c := range s.AllOf {
-		if !w.checkPath(c, path, value, cand, hasCand, depth+1) {
+		if !w.checkPath(c, path, value, cand, hasCand, depth+1, inUnion, false) {
 			return false
 		}
 	}
 	if len(s.AnyOf) > 0 {
-		if len(s.AnyOf) > 2 {
-			w.enableCaches()
-			if w.checkCache == nil {
-				w.checkCache = make(map[compatKey]bool, 16)
-			}
-		}
+		nextUnion := inUnion || len(s.AnyOf) > 1
 		matched := false
-		var seenAny [8]*jsonschema.Schema
-		seenSlice := seenAny[:0]
-		for _, c := range s.AnyOf {
-			if slices.Contains(seenSlice, c) {
+		for i, c := range s.AnyOf {
+			if i > 0 && slices.Contains(s.AnyOf[:i], c) {
 				continue
 			}
-			seenSlice = append(seenSlice, c)
 			ok := false
 			if hasCand {
-				ok = w.checkPath(c, path, value, cand, hasCand, depth+1)
+				ok = w.checkPath(c, path, value, cand, hasCand, depth+1, nextUnion, true)
 			} else {
-				ok = w.compatible(c, path, value, depth+1) && w.checkPath(c, path, value, cand, hasCand, depth+1)
+				ok = w.compatible(c, path, value, depth+1) && w.checkPath(c, path, value, cand, hasCand, depth+1, nextUnion, true)
 			}
 			if w.err != nil {
 				return false
@@ -806,35 +932,34 @@ func (w *walk) checkPathUncached(s *jsonschema.Schema, path []string, value, can
 		}
 	}
 	if len(s.OneOf) > 0 {
-		if len(s.OneOf) > 2 {
-			w.enableCaches()
-			if w.checkCache == nil {
-				w.checkCache = make(map[compatKey]bool, 16)
-			}
-		}
+		nextUnion := inUnion || len(s.OneOf) > 1
 		matches := 0
-		var branchRes map[*jsonschema.Schema]bool
-		if len(s.OneOf) > 2 {
-			branchRes = make(map[*jsonschema.Schema]bool, len(s.OneOf))
+		var resBuf [32]bool
+		var resSlice []bool
+		if len(s.OneOf) <= len(resBuf) {
+			resSlice = resBuf[:len(s.OneOf)]
+		} else {
+			resSlice = make([]bool, len(s.OneOf))
 		}
-		for _, c := range s.OneOf {
+		for i, c := range s.OneOf {
 			ok, cached := false, false
-			if branchRes != nil {
-				ok, cached = branchRes[c]
+			for j := range i {
+				if s.OneOf[j] == c {
+					ok, cached = resSlice[j], true
+					break
+				}
 			}
 			if !cached {
 				if hasCand {
-					ok = w.checkPath(c, path, value, cand, hasCand, depth+1)
+					ok = w.checkPath(c, path, value, cand, hasCand, depth+1, nextUnion, true)
 				} else {
-					ok = w.compatible(c, path, value, depth+1) && w.checkPath(c, path, value, cand, hasCand, depth+1)
+					ok = w.compatible(c, path, value, depth+1) && w.checkPath(c, path, value, cand, hasCand, depth+1, nextUnion, true)
 				}
 				if w.err != nil {
 					return false
 				}
-				if branchRes != nil {
-					branchRes[c] = ok
-				}
 			}
+			resSlice[i] = ok
 			if ok {
 				matches++
 				if !hasCand {
@@ -860,23 +985,24 @@ func typesToMask(t *jsonschema.Types) uint8 {
 	return allowed
 }
 
-func (w *walk) types(s *jsonschema.Schema, path []string, value any, depth int) (uint8, bool) {
+func (w *walk) types(s *jsonschema.Schema, path []string, value any, depth int, inUnion, isDirectBranch bool) (uint8, bool) {
 	if !w.inspect(s, depth, true) {
 		return 0, false
 	}
-	if w.typesCache != nil {
-		if entry, ok := w.typesCache[compatKey{s, len(path)}]; ok {
-			return entry.mask, entry.ok
+	cacheable := inUnion && !isDirectBranch && !isSimpleRefWrapper(s)
+	if cacheable {
+		if mask, ok, hit := w.typesCache.get(compatKey{s, len(path)}); hit {
+			return mask, ok
 		}
 	}
-	mask, ok := w.typesUncached(s, path, value, depth)
-	if w.err == nil && w.typesCache != nil {
-		w.typesCache[compatKey{s, len(path)}] = typeCacheEntry{mask: mask, ok: ok}
+	mask, ok := w.typesUncached(s, path, value, depth, inUnion)
+	if w.err == nil && cacheable {
+		w.typesCache.set(compatKey{s, len(path)}, mask, ok)
 	}
 	return mask, ok
 }
 
-func (w *walk) typesUncached(s *jsonschema.Schema, path []string, value any, depth int) (uint8, bool) {
+func (w *walk) typesUncached(s *jsonschema.Schema, path []string, value any, depth int, inUnion bool) (uint8, bool) {
 	if s.Bool != nil && !*s.Bool {
 		return 0, true
 	}
@@ -886,7 +1012,7 @@ func (w *walk) typesUncached(s *jsonschema.Schema, path []string, value any, dep
 			res &= typesToMask(s.Types)
 		}
 	} else if c := child(s, path[0], value); c != nil {
-		if other, ok := w.types(c, path[1:], member(value, path[0]), depth+1); ok {
+		if other, ok := w.types(c, path[1:], member(value, path[0]), depth+1, inUnion, false); ok {
 			res &= other
 		}
 		if w.err != nil {
@@ -896,7 +1022,7 @@ func (w *walk) typesUncached(s *jsonschema.Schema, path []string, value any, dep
 		return 0, true
 	}
 	if s.Ref != nil {
-		if other, ok := w.types(s.Ref, path, value, depth+1); ok {
+		if other, ok := w.types(s.Ref, path, value, depth+1, inUnion, false); ok {
 			res &= other
 		}
 		if w.err != nil {
@@ -904,7 +1030,7 @@ func (w *walk) typesUncached(s *jsonschema.Schema, path []string, value any, dep
 		}
 	}
 	for _, c := range s.AllOf {
-		if other, ok := w.types(c, path, value, depth+1); ok {
+		if other, ok := w.types(c, path, value, depth+1, inUnion, false); ok {
 			res &= other
 		}
 		if w.err != nil {
@@ -919,22 +1045,14 @@ func (w *walk) typesUncached(s *jsonschema.Schema, path []string, value any, dep
 		if len(branches) == 0 {
 			continue
 		}
-		if len(branches) > 2 {
-			w.enableCaches()
-			if w.typesCache == nil {
-				w.typesCache = make(map[compatKey]typeCacheEntry, 16)
-			}
-		}
+		nextUnion := inUnion || len(branches) > 1
 		var union uint8
-		var seenBuf [8]*jsonschema.Schema
-		seen := seenBuf[:0]
-		for _, c := range branches {
-			if slices.Contains(seen, c) {
+		for i, c := range branches {
+			if i > 0 && slices.Contains(branches[:i], c) {
 				continue
 			}
-			seen = append(seen, c)
 			if w.compatible(c, path, value, depth+1) {
-				if other, ok := w.types(c, path, value, depth+1); ok {
+				if other, ok := w.types(c, path, value, depth+1, nextUnion, true); ok {
 					union |= other
 				}
 			}

@@ -200,3 +200,93 @@ func BenchmarkFieldCompletionsPreparedAuto25(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkSmallAppStatelessAuto25(b *testing.B) {
+	ctx := context.Background()
+	root := compileFastSchema(b, buildAutoCRDSchemaJSON(25))
+	doc := buildAutoDoc(1)
+	lim := Limits{}
+	paths := [][]string{
+		{"metadata"},
+		{"metadata", "name"},
+		{"spec"},
+		{"spec", "entrypoint"},
+		{"spec", "items", "0"},
+		{"spec", "policy"},
+		{"spec", "policy", "url"},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		for _, p := range paths {
+			if res, err := Lookup(ctx, root, p, doc, lim); err != nil || !res.Complete {
+				b.Fatal(err)
+			}
+		}
+		if ok, err := AllowsKey(ctx, root, []string{"spec", "entrypoint"}, doc, lim); err != nil || !ok {
+			b.Fatal(err, ok)
+		}
+		if typ, err := Type(ctx, root, []string{"spec", "policy", "url"}, doc, lim); err != nil || typ != "string" {
+			b.Fatal(err, typ)
+		}
+	}
+}
+
+func BenchmarkSmallAppCursorAuto25(b *testing.B) {
+	ctx := context.Background()
+	root := compileFastSchema(b, buildAutoCRDSchemaJSON(25))
+	prep := Prepare(root)
+	doc := buildAutoDoc(1)
+	lim := Limits{}
+	b.ReportAllocs()
+	for b.Loop() {
+		cur, err := prep.Root(ctx, doc, lim)
+		if err != nil {
+			b.Fatal(err)
+		}
+		metaVal := doc["metadata"].(map[string]any)
+		metaCur, err := cur.StepProperty(ctx, "metadata", metaVal, lim)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for k := range metaVal {
+			if ok, err := metaCur.AllowsKey(ctx, k, lim); err != nil || !ok {
+				b.Fatal(err, ok)
+			}
+		}
+		specVal := doc["spec"].(map[string]any)
+		specCur, err := cur.StepProperty(ctx, "spec", specVal, lim)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for k := range specVal {
+			if ok, err := specCur.AllowsKey(ctx, k, lim); err != nil || !ok {
+				b.Fatal(err, ok)
+			}
+		}
+		itemsVal := specVal["items"].([]any)
+		itemsCur, err := specCur.StepProperty(ctx, "items", itemsVal, lim)
+		if err != nil {
+			b.Fatal(err)
+		}
+		itemCur, err := itemsCur.StepItem(ctx, 0, itemsVal[0], lim)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for k := range itemsVal[0].(map[string]any) {
+			if ok, err := itemCur.AllowsKey(ctx, k, lim); err != nil || !ok {
+				b.Fatal(err, ok)
+			}
+		}
+		polVal := specVal["policy"].(map[string]any)
+		polCur, err := specCur.StepProperty(ctx, "policy", polVal, lim)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for k := range polVal {
+			if ok, err := polCur.AllowsKey(ctx, k, lim); err != nil || !ok {
+				b.Fatal(err, ok)
+			}
+		}
+		_ = cur.Nodes()
+	}
+}

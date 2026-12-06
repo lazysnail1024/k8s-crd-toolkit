@@ -16,7 +16,7 @@ A reusable Go core library for building static-analysis tools and Language Serve
 | `yamlview` | `context.Context`, `Snapshot` -> multi-document `View` | Fault-tolerant Tree-sitter YAML CST preserving duplicate keys, aliases, damage flags, and syntax issues, with zero-allocation indexed child accessors (`MemberCount`/`MemberAt`/`ElementCount`/`ElementAt`); 5 MiB / 256 depth / 2,000 doc hard limits; 10 ms cancellable native slices. |
 | `yamlvalue` | Single-document `View`, `Snapshot`, budget -> effective values | Direct CST projection for ordinary documents and bounded alias/merge projection classifying every value origin as `exact`, `derived`, or `ambiguous`, plus shared-anchor spans so callers avoid unsafe edits. |
 | `schemaquery` | Compiled `jsonschema/v6` graph, path, value -> metadata & candidates | Bounded queries (`Lookup`, `Values`, `AllowsKey`, `Type`, `Properties`, pointer-grouped `SelectShapes`) plus immutable `Prepared` / `Cursor` incremental stepping without re-traversing from root. |
-| `schemacompile` | Raw JSON Schema bytes -> `*jsonschema.Schema` | Single-pass Draft 2020-12 compiler with slab allocation and intra-/cross-document `$defs` pointer deduplication (`Compile`, `Cache`), falling back transparently to `jsonschema/v6`. |
+| `schemacompile` | Raw JSON Schema bytes or decoded JSON value -> `*jsonschema.Schema` | Single-pass Draft 2020-12 compiler (`Compile`, `CompileWithOptions`, `CompileValue`, `Cache`) with exact `jsonschema/v6` JSON Pointer `Location`s, optional prefix-indexed inline subtree dedup, and offline Draft 2020-12 fallback. |
 | `schemavalidate` | Compiled `*jsonschema.Schema`, value -> bool / error | Zero-allocation fast boolean validation (`Valid`, `ValidMemo`, `Validate`, `ValidateMemo`) with cross-branch subtree memoization (`Memo`) and transparent fallback to `(*jsonschema.Schema).Validate`. |
 | `edit` | Base `Snapshot`, next revision, `Plan` -> verified `Snapshot` | Validates base revision, UTF-8 boundaries, `ExpectedText`, and non-overlap before applying replacements in one linear pass; never writes disk. |
 | `index` | URI, scope, revision, `Facts` -> queries & affected URIs | Single-use tickets (`Begin`/`Commit`/`Reuse`/`Remove`), cloned strings (no source buffer pinning), and cancellable, lock-releasing, work-bounded `SymbolsWithPrefixContext`. |
@@ -60,7 +60,7 @@ func main() {
 }
 ```
 
-Requires **Go 1.27.3**, `CGO_ENABLED=1`, and a native C compiler (for the embedded Tree-sitter YAML grammar; a pure-Go fallback builds with `CGO_ENABLED=0` or `-tags purego`). Exact public signatures, cancellation semantics, and budgets are specified in [CONTRACT.md](CONTRACT.md) (current contract `toolkit-design-7`, release `v0.0.1-alpha.4`).
+Requires **Go 1.27.3**, `CGO_ENABLED=1`, and a native C compiler (for the embedded Tree-sitter YAML grammar; a pure-Go fallback builds with `CGO_ENABLED=0` or `-tags purego`). Exact public signatures, cancellation semantics, and budgets are specified in [CONTRACT.md](CONTRACT.md) (current contract `toolkit-design-8`, release `v0.0.1-alpha.5`).
 
 ## Design Guarantees
 
@@ -81,9 +81,9 @@ Each consumer pins an immutable module version and hash-checked contract snapsho
 
 ## Documentation & License
 
-- [Public API contract (`toolkit-design-7`)](CONTRACT.md)
+- [Public API contract (`toolkit-design-8`)](CONTRACT.md)
 - [Contributor build, lint & test guide](DEVELOPMENT.md)
-- [Release notes (`v0.0.1-alpha.4`)](RELEASE_NOTES.md)
+- [Release notes (`v0.0.1-alpha.5`)](RELEASE_NOTES.md)
 - [Embedded YAML grammar provenance & bounded-scanner patch](yamlview/internal/parser/grammar/README.md)
 
 First-party code and documentation are licensed under [MIT](LICENSE). Third-party Go dependencies (`go-tree-sitter`, `jsonschema/v6`, `yaml.v3`, `sigs.k8s.io/yaml`) and the embedded `tree-sitter-yaml` grammar retain their upstream licenses.
