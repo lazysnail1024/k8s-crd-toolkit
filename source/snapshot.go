@@ -48,7 +48,8 @@ func New(uri URI, revision Revision, text string) (Snapshot, error) {
 				uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
 			nonASCII |= w
 			x := w ^ 0x0a0a0a0a0a0a0a0a
-			m := (x - 0x0101010101010101) &^ x & 0x8080808080808080
+			y := (x & 0x7f7f7f7f7f7f7f7f) + 0x7f7f7f7f7f7f7f7f
+			m := ^(y | x | 0x7f7f7f7f7f7f7f7f)
 			for m != 0 {
 				off := bits.TrailingZeros64(m) >> 3
 				starts[k] = uint32(i + off + 1)

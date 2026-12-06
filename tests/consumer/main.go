@@ -241,7 +241,7 @@ func auditCases() {
 	}
 	c, cancel := context.WithTimeout(ctx, time.Millisecond)
 	start := time.Now()
-	_, eTo := yamlview.Parse(c, snap(strings.Repeat("item: [1, 2, 3, 4]\n", 40000)))
+	_, eTo := yamlview.Parse(c, snap(strings.Repeat("item: [1, 2, 3, 4]\n", 200000)))
 	cancel()
 	chk(kv{"depth-boundary", snd(parseComplete(ctx, strings.Repeat("[", 256)+"0"+strings.Repeat("]", 256)))}, kv{"document-boundary", e2 == nil && len(v2.Documents()) == 2000}, kv{"recovery-three", e == nil && len(ds) == 3 && ds[0].Complete() && !ds[1].Complete() && ds[2].Complete()}, kv{"issues-copy", len(issues) > 0 && v.Issues()[0].Message != "changed"}, kv{"raw-structure-parse", ok}, kv{"in-flight-deadline", errors.Is(eTo, context.DeadlineExceeded)}, kv{"cancel-return-bounded", time.Since(start) < 5*time.Second})
 }
@@ -410,7 +410,7 @@ func retentionCases() {
 				if mode == "error" {
 					input = strings.Repeat("[", 600) + "0" + strings.Repeat("]", 600)
 				} else if mode == "cancel" {
-					input = strings.Repeat("- [a,b,c,d,e,f,g,h,i,j]\n", 20000)
+					input = "? items\n:\n" + strings.Repeat("  - [a,b,c,d,e,f,g,h,i,j]\n", 20000)
 					ctx, cancel = context.WithTimeout(ctx, time.Millisecond)
 				}
 				_, e := yamlview.Parse(ctx, snap(input))
