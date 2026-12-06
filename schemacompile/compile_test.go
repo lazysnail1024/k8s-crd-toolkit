@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -18,7 +19,7 @@ func buildLargeCRDJSON(versions, defsCount int) []byte {
 	defs = append(defs, `"port":{"type":"object","required":["containerPort"],"additionalProperties":false,"properties":{"name":{"type":"string"},"containerPort":{"type":"integer","minimum":1,"maximum":65535},"protocol":{"enum":["TCP","UDP","SCTP"]}}}`)
 	defs = append(defs, `"container":{"type":"object","required":["name","image"],"additionalProperties":false,"properties":{"name":{"type":"string"},"image":{"type":"string"},"command":{"type":"array","items":{"type":"string"}},"args":{"type":"array","items":{"type":"string"}},"env":{"type":"array","items":{"$ref":"#/$defs/env"}},"ports":{"type":"array","items":{"$ref":"#/$defs/port"}}}}`)
 	for i := range defsCount {
-		defs = append(defs, fmt.Sprintf(`"extra_%03d":{"type":"object","additionalProperties":false,"properties":{"name":{"type":"string"},"enabled":{"type":"boolean"},"count":{"type":"integer","minimum":0},"mode":{"enum":["a","b","c"]},"container":{"$ref":"#/$defs/container"}}}`, i))
+		defs = append(defs, fmt.Sprintf(`"extra_%03d":{"type":"object","additionalProperties":false,"properties":{"name":{"type":"string","description":"Field %d description with \\\"quotes\\\" and newline\\nend"},"enabled":{"type":"boolean"},"count":{"type":"integer","minimum":0},"mode":{"enum":["a","b","c"]},"container":{"$ref":"#/$defs/container"}}}`, i, i))
 	}
 	var branches []string
 	for v := range versions {
@@ -30,6 +31,94 @@ func buildLargeCRDJSON(versions, defsCount int) []byte {
 		branches = append(branches, fmt.Sprintf(`{"type":"object","required":["apiVersion","kind","spec"],"additionalProperties":false,"properties":{%s}}`, strings.Join(props, ",")))
 	}
 	return []byte(fmt.Sprintf(`{"$schema":"https://json-schema.org/draft/2020-12/schema","anyOf":[%s],"$defs":{%s}}`, strings.Join(branches, ","), strings.Join(defs, ",")))
+}
+
+// buildDeepNoDefsCRDJSON generates a ~2.3 MB deeply nested K8s-style CRD schema
+// with NO $defs (simulating flattened single-version CRDs like 4.1.6-Workflow).
+func buildDeepNoDefsCRDJSON() []byte {
+	envVar := `{"type":"object","description":"EnvVar represents an environment variable present in a Container.","required":["name"],"properties":{"name":{"type":"string","description":"Name of the environment variable. Must be a C_IDENTIFIER."},"value":{"type":"string","description":"Variable references $(VAR_NAME) are expanded using the previously defined environment variables."},"valueFrom":{"type":"object","description":"Source for the environment variable's value.","properties":{"fieldRef":{"type":"object","required":["fieldPath"],"properties":{"apiVersion":{"type":"string"},"fieldPath":{"type":"string"}}},"secretKeyRef":{"type":"object","required":["key"],"properties":{"key":{"type":"string"},"name":{"type":"string"},"optional":{"type":"boolean"}}},"configMapKeyRef":{"type":"object","required":["key"],"properties":{"key":{"type":"string"},"name":{"type":"string"},"optional":{"type":"boolean"}}}}}}}`
+	volMount := `{"type":"object","description":"VolumeMount describes a mounting of a Volume within a container.","required":["mountPath","name"],"properties":{"mountPath":{"type":"string"},"mountPropagation":{"type":"string","enum":["None","HostToContainer","Bidirectional"]},"name":{"type":"string"},"readOnly":{"type":"boolean"},"subPath":{"type":"string"},"subPathExpr":{"type":"string"}}}`
+	resources := `{"type":"object","description":"ResourceRequirements describes the compute resource requirements.","properties":{"limits":{"type":"object","additionalProperties":{"anyOf":[{"type":"integer"},{"type":"string"}],"pattern":"^(\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))))?$"}},"requests":{"type":"object","additionalProperties":{"anyOf":[{"type":"integer"},{"type":"string"}]}}}}`
+	container := fmt.Sprintf(`{"type":"object","description":"A single application container that you want to run within a pod.","required":["name"],"properties":{"name":{"type":"string","minLength":1},"image":{"type":"string"},"imagePullPolicy":{"type":"string","enum":["Always","Never","IfNotPresent"]},"command":{"type":"array","items":{"type":"string"}},"args":{"type":"array","items":{"type":"string"}},"workingDir":{"type":"string"},"env":{"type":"array","items":%s},"volumeMounts":{"type":"array","items":%s},"resources":%s,"securityContext":{"type":"object","properties":{"privileged":{"type":"boolean"},"readOnlyRootFilesystem":{"type":"boolean"},"runAsNonRoot":{"type":"boolean"},"runAsUser":{"type":"integer","minimum":0}}},"ports":{"type":"array","items":{"type":"object","required":["containerPort"],"properties":{"containerPort":{"type":"integer","minimum":1,"maximum":65535},"name":{"type":"string"},"protocol":{"type":"string","enum":["TCP","UDP","SCTP"]}}}}}}`, envVar, volMount, resources)
+	// Nest containers inside deep template/step/dag/podSpec branches to hit ~2.3 MB and 12+ levels.
+	stage := fmt.Sprintf(`{"type":"object","description":"Stage definition with nested containers and sidecars.","properties":{"name":{"type":"string"},"container":%s,"initContainers":{"type":"array","items":%s},"sidecars":{"type":"array","items":%s},"metadata":{"type":"object","x-kubernetes-preserve-unknown-fields":true,"properties":{"labels":{"type":"object","additionalProperties":{"type":"string"}},"annotations":{"type":"object","additionalProperties":{"type":"string"}}}},"retryStrategy":{"type":"object","properties":{"limit":{"anyOf":[{"type":"integer"},{"type":"string"}]},"retryPolicy":{"type":"string","enum":["Always","OnFailure","OnError","OnTransientError"]}}}}}`, container, container, container)
+	group := fmt.Sprintf(`{"type":"object","description":"Execution group containing deeply nested stages.","properties":{"primary":%s,"fallback":%s,"steps":{"type":"array","items":{"type":"array","items":%s}}}}`, stage, stage, stage)
+
+	var b strings.Builder
+	b.Grow(2_500_000)
+	b.WriteString(`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["apiVersion","kind","spec"],"properties":{"apiVersion":{"type":"string"},"kind":{"type":"string"},"metadata":{"type":"object","properties":{"name":{"type":"string"},"namespace":{"type":"string"}}},"spec":{"type":"object","properties":{`)
+	// ~100 groups * ~23 KB each ~= 2.3 MB.
+	for i := range 100 {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, `"section_%03d":%s`, i, group)
+	}
+	b.WriteString(`}}}}`)
+	return []byte(b.String())
+}
+
+func assertSchemaLocationsMatch(t *testing.T, path string, got, want *jsonschema.Schema, visited map[*jsonschema.Schema]bool) {
+	t.Helper()
+	if (got == nil) != (want == nil) {
+		t.Fatalf("%s: nil mismatch got=%v want=%v", path, got != nil, want != nil)
+	}
+	if got == nil || visited[got] {
+		return
+	}
+	visited[got] = true
+	if got.Location != want.Location {
+		t.Fatalf("%s: Location got %q, want %q", path, got.Location, want.Location)
+	}
+	if got.Ref != nil || want.Ref != nil {
+		assertSchemaLocationsMatch(t, path+"/$ref", got.Ref, want.Ref, visited)
+	}
+	if got.Not != nil || want.Not != nil {
+		assertSchemaLocationsMatch(t, path+"/not", got.Not, want.Not, visited)
+	}
+	if got.If != nil || want.If != nil {
+		assertSchemaLocationsMatch(t, path+"/if", got.If, want.If, visited)
+	}
+	if got.Then != nil || want.Then != nil {
+		assertSchemaLocationsMatch(t, path+"/then", got.Then, want.Then, visited)
+	}
+	if got.Else != nil || want.Else != nil {
+		assertSchemaLocationsMatch(t, path+"/else", got.Else, want.Else, visited)
+	}
+	if got.Items2020 != nil || want.Items2020 != nil {
+		assertSchemaLocationsMatch(t, path+"/items", got.Items2020, want.Items2020, visited)
+	}
+	if got.Contains != nil || want.Contains != nil {
+		assertSchemaLocationsMatch(t, path+"/contains", got.Contains, want.Contains, visited)
+	}
+	if got.PropertyNames != nil || want.PropertyNames != nil {
+		assertSchemaLocationsMatch(t, path+"/propertyNames", got.PropertyNames, want.PropertyNames, visited)
+	}
+	if gs, ok := got.AdditionalProperties.(*jsonschema.Schema); ok {
+		ws, wok := want.AdditionalProperties.(*jsonschema.Schema)
+		if !wok {
+			t.Fatalf("%s/additionalProperties: want schema", path)
+		}
+		assertSchemaLocationsMatch(t, path+"/additionalProperties", gs, ws, visited)
+	}
+	for k, ws := range want.Properties {
+		assertSchemaLocationsMatch(t, path+"/properties/"+k, got.Properties[k], ws, visited)
+	}
+	for k, ws := range want.DependentSchemas {
+		assertSchemaLocationsMatch(t, path+"/dependentSchemas/"+k, got.DependentSchemas[k], ws, visited)
+	}
+	for i := range want.AllOf {
+		assertSchemaLocationsMatch(t, fmt.Sprintf("%s/allOf/%d", path, i), got.AllOf[i], want.AllOf[i], visited)
+	}
+	for i := range want.AnyOf {
+		assertSchemaLocationsMatch(t, fmt.Sprintf("%s/anyOf/%d", path, i), got.AnyOf[i], want.AnyOf[i], visited)
+	}
+	for i := range want.OneOf {
+		assertSchemaLocationsMatch(t, fmt.Sprintf("%s/oneOf/%d", path, i), got.OneOf[i], want.OneOf[i], visited)
+	}
+	for i := range want.PrefixItems {
+		assertSchemaLocationsMatch(t, fmt.Sprintf("%s/prefixItems/%d", path, i), got.PrefixItems[i], want.PrefixItems[i], visited)
+	}
 }
 
 func TestCompileMatchesStandardCompiler(t *testing.T) {
@@ -47,13 +136,17 @@ func TestCompileMatchesStandardCompiler(t *testing.T) {
 			"required": ["name", "spec"],
 			"additionalProperties": false,
 			"properties": {
-				"name": {"type": "string", "minLength": 2, "maxLength": 20, "pattern": "^[a-z0-9-]+$", "description": "resource name"},
+				"name": {"type": "string", "minLength": 2, "maxLength": 20, "pattern": "^[a-z0-9-]+$", "description": "resource \"name\"\nline2\t\u0041\uD83D\uDE00"},
 				"count": {"type": ["integer", "null"], "minimum": 0, "maximum": 100, "multipleOf": 2},
 				"mode": {"enum": ["fast", "safe", 1, true]},
 				"tag": {"const": "v1"},
 				"tuple": {"type": "array", "prefixItems": [{"type": "string"}], "items": {"type": "integer"}},
 				"spec": {"$ref": "#/$defs/node"},
-				"cond": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "if": {"required": ["a"]}, "then": {"required": ["b"]}}
+				"cond": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}, "then": {"required": ["b"]}, "if": {"required": ["a"]}, "else": {"required": ["a"]}},
+				"a/b~c d%e;f,g?h": {"type": "object", "x-kubernetes-preserve-unknown-fields": true, "additionalProperties": {"type": "string"}},
+				"boolProp": true,
+				"forbidProp": false,
+				"depObj": {"type": "object", "dependentSchemas": {"x": {"required": ["y"]}}}
 			},
 			"$defs": {
 				"node": {
@@ -61,7 +154,14 @@ func TestCompileMatchesStandardCompiler(t *testing.T) {
 					"additionalProperties": false,
 					"properties": {
 						"val": {"type": "string"},
-						"next": {"$ref": "#/$defs/node"}
+						"next": {"$ref": "#/$defs/node"},
+						"other": {"$ref": "#/$defs/peer~1item%20one"}
+					}
+				},
+				"peer/item one": {
+					"type": "object",
+					"properties": {
+						"back": {"$ref": "#/$defs/node"}
 					}
 				}
 			}
@@ -89,27 +189,91 @@ func TestCompileMatchesStandardCompiler(t *testing.T) {
 	for _, sc := range schemas {
 		t.Run(sc.name, func(t *testing.T) {
 			raw := []byte(sc.raw)
-			_, fastOK := cache.tryFastCompile("urn:test:"+sc.name, raw)
+			url := "urn:test:" + sc.name
+			_, fastOK := (*Cache)(nil).tryFastCompile(url, raw, Options{})
 			if fastOK != sc.wantFast {
 				t.Fatalf("tryFastCompile ok=%v want=%v", fastOK, sc.wantFast)
 			}
-			got, err := cache.Compile("urn:test:"+sc.name, raw)
+			gotDirect, err := Compile(url, raw)
 			if err != nil {
 				t.Fatalf("Compile: %v", err)
 			}
-			want, err := fallbackCompile("urn:test:"+sc.name, raw)
+			gotDedup, err := CompileWithOptions(url, raw, Options{DeduplicateSubtrees: true})
+			if err != nil {
+				t.Fatalf("CompileWithOptions(dedup): %v", err)
+			}
+			gotCached, err := cache.Compile(url, raw)
+			if err != nil {
+				t.Fatalf("cache.Compile: %v", err)
+			}
+			decoded, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatalf("UnmarshalJSON: %v", err)
+			}
+			gotVal, err := CompileValue(url, decoded)
+			if err != nil {
+				t.Fatalf("CompileValue: %v", err)
+			}
+			want, err := fallbackCompile(url, raw)
 			if err != nil {
 				t.Fatalf("fallbackCompile: %v", err)
 			}
+
+			// Verify exact Location parity on every reachable node.
+			assertSchemaLocationsMatch(t, "Compile/"+sc.name, gotDirect, want, map[*jsonschema.Schema]bool{})
+			assertSchemaLocationsMatch(t, "CompileValue/"+sc.name, gotVal, want, map[*jsonschema.Schema]bool{})
+
+			// Verify description unescaping matches encoding/json exactly.
+			if sc.name == "rich-2020" {
+				if gotDirect.Properties["name"].Description != want.Properties["name"].Description {
+					t.Fatalf("description got %q, want %q", gotDirect.Properties["name"].Description, want.Properties["name"].Description)
+				}
+			}
+
 			for i, v := range values {
-				gw := got.Validate(v) == nil
 				ww := want.Validate(v) == nil
-				gb := schemavalidate.Valid(got, v)
-				if gw != ww || gb != ww {
-					t.Fatalf("val[%d]=%#v: fast.Validate=%v std.Validate=%v Valid=%v", i, v, gw, ww, gb)
+				if (gotDirect.Validate(v) == nil) != ww ||
+					(gotDedup.Validate(v) == nil) != ww ||
+					(gotCached.Validate(v) == nil) != ww ||
+					(gotVal.Validate(v) == nil) != ww ||
+					schemavalidate.Valid(gotDirect, v) != ww {
+					t.Fatalf("val[%d]=%#v mismatch vs std=%v", i, v, ww)
 				}
 			}
 		})
+	}
+}
+
+func TestOfflineFallbackAndDefaultDraft2020(t *testing.T) {
+	// External HTTP and file:// $refs must fail cleanly without network or disk reads.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{"remote-http", `{"$ref":"https://example.invalid/schema.json"}`},
+		{"local-file", `{"$ref":"file:///etc/hosts"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Compile("urn:offline:"+tc.name, []byte(tc.raw)); err == nil {
+				t.Fatalf("expected offline load error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	// Schema omitting $schema that falls back (unevaluatedProperties) must default to Draft 2020-12.
+	noSchema := []byte(`{"type":"object","properties":{"a":{"type":"string"}},"unevaluatedProperties":false}`)
+	s, err := Compile("urn:default-draft", noSchema)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if s.DraftVersion != 2020 {
+		t.Fatalf("DraftVersion = %d, want 2020", s.DraftVersion)
+	}
+	if s.Validate(map[string]any{"a": "ok"}) != nil {
+		t.Fatalf("valid object failed")
+	}
+	if s.Validate(map[string]any{"a": "ok", "b": 1}) == nil {
+		t.Fatalf("unexpected unevaluated property accepted")
 	}
 }
 
@@ -120,7 +284,9 @@ func TestCrossDocumentDefPointerSharingAndConcurrency(t *testing.T) {
 		"properties": {"v1Only": {"type": "string"}, "c": {"$ref": "#/$defs/container"}},
 		"$defs": {
 			"env": {"type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "string"}}},
-			"container": {"type": "object", "properties": {"name": {"type": "string"}, "env": {"type": "array", "items": {"$ref": "#/$defs/env"}}}}
+			"container": {"type": "object", "properties": {"name": {"type": "string"}, "env": {"type": "array", "items": {"$ref": "#/$defs/env"}}}},
+			"cycA": {"type": "object", "properties": {"b": {"$ref": "#/$defs/cycB"}}},
+			"cycB": {"type": "object", "properties": {"a": {"$ref": "#/$defs/cycA"}}}
 		}
 	}`)
 	v2 := []byte(`{
@@ -129,7 +295,9 @@ func TestCrossDocumentDefPointerSharingAndConcurrency(t *testing.T) {
 		"properties": {"v2Only": {"type": "integer"}, "c": {"$ref": "#/$defs/container"}},
 		"$defs": {
 			"env": {"type": "object", "properties": {"name": {"type": "string"}, "value": {"type": "string"}}},
-			"container": {"type": "object", "properties": {"name": {"type": "string"}, "env": {"type": "array", "items": {"$ref": "#/$defs/env"}}}}
+			"container": {"type": "object", "properties": {"name": {"type": "string"}, "env": {"type": "array", "items": {"$ref": "#/$defs/env"}}}},
+			"cycA": {"type": "object", "properties": {"b": {"$ref": "#/$defs/cycB"}}},
+			"cycB": {"type": "object", "properties": {"a": {"$ref": "#/$defs/cycA"}}}
 		}
 	}`)
 	cache := NewCache()
@@ -143,6 +311,13 @@ func TestCrossDocumentDefPointerSharingAndConcurrency(t *testing.T) {
 	}
 	if s1.Properties["c"].Ref != s2.Properties["c"].Ref {
 		t.Fatalf("expected identical $defs/container across schemas to share one *jsonschema.Schema pointer")
+	}
+	// Inline property Locations remain document-specific!
+	if s1.Properties["v1Only"].Location != "urn:v1#/properties/v1Only" {
+		t.Fatalf("s1 v1Only Location = %q", s1.Properties["v1Only"].Location)
+	}
+	if s2.Properties["v2Only"].Location != "urn:v2#/properties/v2Only" {
+		t.Fatalf("s2 v2Only Location = %q", s2.Properties["v2Only"].Location)
 	}
 
 	// Concurrent Compile calls on shared Cache under -race.
@@ -163,19 +338,93 @@ func TestCrossDocumentDefPointerSharingAndConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
+func TestPointerEscapingMatchesNetURLAllBytes(t *testing.T) {
+	for b := range 256 {
+		tok := string([]byte{'a', byte(b), 'z'})
+		got := string(appendEscapedPointerToken(nil, tok))
+		escaped := strings.ReplaceAll(strings.ReplaceAll(tok, "~", "~0"), "/", "~1")
+		want := url.PathEscape(escaped)
+		if got != want {
+			t.Fatalf("byte 0x%02X: got %q, want %q", b, got, want)
+		}
+	}
+}
+
+func TestStringUnescapingMatchesEncodingJSON(t *testing.T) {
+	cases := []string{
+		`""`,
+		`"simple ascii"`,
+		`"\"\\\/\b\f\n\r\t"`,
+		`"\u0041\u00e9\u4e2d\u6587"`,
+		`"\uD83D\uDE00"`,
+		`"\uD800lone\uDFFF"`,
+		`"\uD83Dnotpair"`,
+		"\"utf8-\xe4\xb8\xad\xe6\x96\x87-\xf0\x9f\x98\x80\"",
+		"\"bad-utf8-\xff\xfe-tail\"",
+		"\"bad-utf8-escaped-\\n-\xff\"",
+	}
+	for _, raw := range cases {
+		var want string
+		if err := json.Unmarshal([]byte(raw), &want); err != nil {
+			t.Fatalf("json.Unmarshal(%q): %v", raw, err)
+		}
+		got, next, ok := parseString(raw, 0)
+		if !ok || next != len(raw) || got != want {
+			t.Fatalf("parseString(%q) = (%q, %d, %v), want (%q, %d, true)", raw, got, next, ok, want, len(raw))
+		}
+	}
+}
+
+func TestDedupOptionsSharesSubtreesAndKeepsDistinctExtensions(t *testing.T) {
+	raw := []byte(`{
+		"$schema": "https://json-schema.org/draft/2020-12/schema",
+		"type": "object",
+		"properties": {
+			"first": {"type": "object", "description": "shared container object for dedup test", "properties": {"name": {"type": "string"}, "value": {"type": "string"}}},
+			"second": {"type": "object", "description": "shared container object for dedup test", "properties": {"name": {"type": "string"}, "value": {"type": "string"}}},
+			"open": {"type": "object", "x-kubernetes-preserve-unknown-fields": true},
+			"plain": {"type": "object"}
+		}
+	}`)
+	exact, err := Compile("urn:test:dedup", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exact.Properties["first"] == exact.Properties["second"] {
+		t.Fatalf("exact Compile should not merge distinct inline paths")
+	}
+	if exact.Properties["first"].Location != "urn:test:dedup#/properties/first" ||
+		exact.Properties["second"].Location != "urn:test:dedup#/properties/second" ||
+		exact.Properties["open"].Location != "urn:test:dedup#/properties/open" ||
+		exact.Properties["plain"].Location != "urn:test:dedup#/properties/plain" {
+		t.Fatalf("unexpected exact locations: first=%q second=%q open=%q plain=%q",
+			exact.Properties["first"].Location, exact.Properties["second"].Location,
+			exact.Properties["open"].Location, exact.Properties["plain"].Location)
+	}
+
+	dedup, err := CompileWithOptions("urn:test:dedup", raw, Options{DeduplicateSubtrees: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dedup.Properties["first"] != dedup.Properties["second"] {
+		t.Fatalf("DeduplicateSubtrees should share identical inline subtrees")
+	}
+	if dedup.Properties["first"].Location != "urn:test:dedup#/properties/first" {
+		t.Fatalf("first-occurrence Location = %q, want urn:test:dedup#/properties/first", dedup.Properties["first"].Location)
+	}
+	if dedup.Properties["open"] == dedup.Properties["plain"] {
+		t.Fatalf("distinct raw JSON (x-kubernetes-preserve-unknown-fields) must not collide")
+	}
+	if dedup.Properties["open"].Location != "urn:test:dedup#/properties/open" {
+		t.Fatalf("open Location = %q", dedup.Properties["open"].Location)
+	}
+}
+
 func BenchmarkCompileLargeCRDStd(b *testing.B) {
 	raw := buildLargeCRDJSON(25, 120)
 	b.ReportAllocs()
 	for b.Loop() {
-		val, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
-		if err != nil {
-			b.Fatal(err)
-		}
-		c := jsonschema.NewCompiler()
-		if err := c.AddResource("urn:bench:crd", val); err != nil {
-			b.Fatal(err)
-		}
-		if _, err := c.Compile("urn:bench:crd"); err != nil {
+		if _, err := fallbackCompile("urn:bench:crd", raw); err != nil {
 			b.Fatal(err)
 		}
 	}
@@ -205,6 +454,102 @@ func BenchmarkCompileLargeCRDFastWithCache(b *testing.B) {
 	}
 }
 
+func BenchmarkCompileDeepNoDefs2MBStd(b *testing.B) {
+	raw := buildDeepNoDefsCRDJSON()
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := fallbackCompile("urn:bench:deep2mb", raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCompileDeepNoDefs2MBFast(b *testing.B) {
+	raw := buildDeepNoDefsCRDJSON()
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := Compile("urn:bench:deep2mb", raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCompileDeepNoDefs2MBDedup(b *testing.B) {
+	raw := buildDeepNoDefsCRDJSON()
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := CompileWithOptions("urn:bench:deep2mb", raw, Options{DeduplicateSubtrees: true}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCompileAuto18With300DefsColdDedup(b *testing.B) {
+	raw := buildLargeCRDJSON(18, 300)
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := CompileWithOptions("urn:bench:auto18", raw, Options{DeduplicateSubtrees: true}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCompileDeepNoDefs2MBValue(b *testing.B) {
+	raw := buildDeepNoDefsCRDJSON()
+	decoded, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := CompileValue("urn:bench:deep2mb", decoded); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCompileAuto18With300DefsStd(b *testing.B) {
+	raw := buildLargeCRDJSON(18, 300)
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := fallbackCompile("urn:bench:auto18", raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCompileAuto18With300DefsCold(b *testing.B) {
+	raw := buildLargeCRDJSON(18, 300)
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := Compile("urn:bench:auto18", raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkCompileAuto18With300DefsWarmCache(b *testing.B) {
+	raw := buildLargeCRDJSON(18, 300)
+	cache := NewCache()
+	if _, err := cache.Compile("urn:bench:auto18:warm", raw); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(len(raw)))
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := cache.Compile("urn:bench:auto18", raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
 func FuzzCompileMatchesStandard(f *testing.F) {
 	for _, seed := range []string{
 		`{"type":"string","minLength":1}`,
@@ -213,6 +558,7 @@ func FuzzCompileMatchesStandard(f *testing.F) {
 		`{"anyOf":[{"const":1},{"const":"a"}]}`,
 		`{"type":"array","prefixItems":[{"type":"string"}],"items":{"type":"integer"}}`,
 		`{"$ref":"#/$defs/x","$defs":{"x":{"type":"boolean"}}}`,
+		`{"type":"object","properties":{"a/b~c d":{"type":"string","description":"hi\\n\\uD83D\\uDE00"}}}`,
 	} {
 		f.Add(seed)
 	}
@@ -224,17 +570,23 @@ func FuzzCompileMatchesStandard(f *testing.F) {
 		if len(raw) > 512 {
 			t.Skip()
 		}
-		got, fastOK := (*Cache)(nil).tryFastCompile("urn:fuzz", []byte(raw))
+		got, fastOK := (*Cache)(nil).tryFastCompile("urn:fuzz", []byte(raw), Options{})
 		if !fastOK {
 			return
+		}
+		gotDedup, dedupOK := (*Cache)(nil).tryFastCompile("urn:fuzz", []byte(raw), Options{DeduplicateSubtrees: true})
+		if !dedupOK {
+			t.Fatalf("dedup fast compile failed where non-dedup succeeded on %s", raw)
 		}
 		want, err := fallbackCompile("urn:fuzz", []byte(raw))
 		if err != nil {
 			t.Fatalf("fast compile succeeded on %s but standard compiler failed: %v", raw, err)
 		}
+		assertSchemaLocationsMatch(t, "fuzz", got, want, map[*jsonschema.Schema]bool{})
 		for _, v := range probes {
-			if (got.Validate(v) == nil) != (want.Validate(v) == nil) {
-				t.Fatalf("validation mismatch on schema=%s val=%#v: got=%v want=%v", raw, v, got.Validate(v), want.Validate(v))
+			ww := want.Validate(v) == nil
+			if (got.Validate(v) == nil) != ww || (gotDedup.Validate(v) == nil) != ww {
+				t.Fatalf("validation mismatch on schema=%s val=%#v: got=%v dedup=%v want=%v", raw, v, got.Validate(v), gotDedup.Validate(v), want.Validate(v))
 			}
 		}
 	})

@@ -1,6 +1,6 @@
 # Toolkit public API contract
 
-Contract ID: `toolkit-design-7`. Consumers pin an implementation source commit; no release is required. The provider is k8s-crd-toolkit. The current API covers source coordinates, YAML structure and effective values, compiled-schema compilation/validation/editor queries, checked text edits, incremental facts, cancellable work-bounded symbol queries, and input/work/discovery bookkeeping. Consumers depend only on this contract and their pinned implementation, without reading provider internals. Verification evidence identifies the exact implementation and platform tested; this contract does not assert that downstream editors have adopted it.
+Contract ID: `toolkit-design-8`. Consumers pin an implementation source commit; no release is required. The provider is k8s-crd-toolkit. The current API covers source coordinates, YAML structure and effective values, compiled-schema compilation/validation/editor queries, checked text edits, incremental facts, cancellable work-bounded symbol queries, and input/work/discovery bookkeeping. Consumers depend only on this contract and their pinned implementation, without reading provider internals. Verification evidence identifies the exact implementation and platform tested; this contract does not assert that downstream editors have adopted it.
 
 This file is the sole editable source of the API definition. Consumers retain a byte-identical snapshot and its SHA-256. The contract ID describes the contract revision; Go module SemVer selects an implementation. Upgrades must explicitly update both the snapshot and implementation lock. Changing only a digest does not establish compatibility.
 
@@ -173,15 +173,24 @@ func (c Cursor) Properties(ctx context.Context, limits Limits) ([]PropertyInfo, 
 ## schemacompile: fast Draft 2020-12 JSON Schema compilation
 
 ```go
+type Options struct {
+    DeduplicateSubtrees bool
+}
 type Cache struct { /* private */ }
 func NewCache() *Cache
-func (c *Cache) Compile(url string, raw []byte) (*jsonschema.Schema, error)
 func Compile(url string, raw []byte) (*jsonschema.Schema, error)
+func CompileWithOptions(url string, raw []byte, opts Options) (*jsonschema.Schema, error)
+func CompileValue(url string, doc any) (*jsonschema.Schema, error)
+func (c *Cache) Compile(url string, raw []byte) (*jsonschema.Schema, error)
+func (c *Cache) CompileWithOptions(url string, raw []byte, opts Options) (*jsonschema.Schema, error)
+func (c *Cache) CompileValue(url string, doc any) (*jsonschema.Schema, error)
 ```
 
-- Compile compiles a raw JSON Schema document directly into a standard `*jsonschema.Schema` graph compatible with `(*jsonschema.Schema).Validate`, `schemavalidate`, and `schemaquery`.
-- For standard Draft 2020-12 CRD subsets (including local `#/$defs/...` references, combinators, type/enum/const/object/array/string/number constraints, and annotations), Compile constructs the compiled graph via single-pass JSON scanning, slab allocation, and identical `$defs` pointer deduplication. Any construct outside the fast subset (remote `$ref`, `$dynamicRef`, `$anchor`, older `$schema` drafts, conditional/unevaluated/format/content/patternProperties/dependencies keywords, invalid JSON, or invalid metaschema values) transparently falls back to `jsonschema.NewCompiler()` so behavior and errors match `jsonschema/v6`.
-- `Cache` is a concurrency-safe optional cache that shares identical compiled `$defs` pointers, compiled enums, and compiled regexps across multiple `Compile` calls (for example, multiple CRD schema versions). Compiled schemas returned by `Compile` or `(*Cache).Compile` must be treated as immutable by callers.
+- Compile and CompileValue compile a raw JSON Schema document or a caller-decoded JSON value (`bool` or `map[string]any`) directly into a standard `*jsonschema.Schema` graph compatible with `(*jsonschema.Schema).Validate`, `schemavalidate`, and `schemaquery`.
+- For standard Draft 2020-12 CRD subsets (including local `#/$defs/...` references, combinators, type/enum/const/object/array/string/number constraints, and annotations), Compile constructs the compiled graph via single-pass forward-cursor JSON scanning and slab allocation, preserving exact `jsonschema/v6` JSON Pointer `Location` strings (RFC 6901 + RFC 3986 path-segment escaping) on every node.
+- `Options{DeduplicateSubtrees: true}` enables single-pass prefix-indexed inline subtree sharing within a document to reduce compile time and heap usage on large flattened CRD schemas without `$defs`; deduplicated inline subschemas retain the `Location` of their first occurrence.
+- Any construct outside the fast subset (external `$ref`, `$dynamicRef`, `$anchor`, older `$schema` drafts, `unevaluatedProperties`/`unevaluatedItems`, content keywords, legacy `dependencies`/`additionalItems`, relative resource URLs, invalid JSON, or invalid metaschema values) transparently falls back to an offline `jsonschema.NewCompiler()` configured with `DefaultDraft(jsonschema.Draft2020)` and an external-load-rejecting `URLLoader` (no network or filesystem reads).
+- `Cache` is a concurrency-safe optional cache that shares identical compiled `$defs` pointers (retaining the first compiled `Location`), compiled enums, and compiled regexps across multiple `Compile`/`CompileWithOptions`/`CompileValue` calls. Compiled schemas returned by this package must be treated as immutable by callers.
 
 ## schemavalidate: fast JSON Schema validation and memoization
 

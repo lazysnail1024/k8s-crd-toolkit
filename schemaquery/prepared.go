@@ -43,6 +43,7 @@ type prepNode struct {
 	typeMask          uint8
 	finite            bool
 	isPureRef         bool
+	isPureSingleUnion bool
 
 	ref         *prepNode
 	allOf       []*prepNode
@@ -513,6 +514,16 @@ func Prepare(root *jsonschema.Schema) *Prepared {
 			mask = 0
 		}
 		pn.closureTypeMask = mask
+		if len(closure) == 1 && ((len(pn.anyOf) > 0) != (len(pn.oneOf) > 0)) &&
+			!pn.unsupportedStrict && !pn.boolFalse && !pn.closedAddl &&
+			pn.typeMask == allTypes && len(pn.props) == 0 && pn.addlProp == nil &&
+			len(pn.prefixItems) == 0 && pn.items2020 == nil && pn.itemsSchema == nil &&
+			len(pn.itemsTuple) == 0 && len(pn.requiredSet) == 0 &&
+			pn.schema.Const == nil && pn.schema.Enum == nil &&
+			pn.schema.Title == "" && pn.schema.Description == "" &&
+			pn.schema.Default == nil && !pn.schema.Deprecated {
+			pn.isPureSingleUnion = true
+		}
 	}
 
 	// Pass 3: compute unionFiniteProps for nodes whose closure contains AnyOf/OneOf,
@@ -693,6 +704,22 @@ func branchHasUnions(b cursorBranch) bool {
 	return false
 }
 
+func (c Cursor) resSlice(one *[1]cursorBranch) []cursorBranch {
+	if c.hasOneRes {
+		one[0] = c.oneRes
+		return one[:]
+	}
+	return c.manyRes
+}
+
+func (c Cursor) rawSlice(one *[1]cursorBranch) []cursorBranch {
+	if c.hasOneRaw {
+		one[0] = c.oneRaw
+		return one[:]
+	}
+	return c.manyRaw
+}
+
 func (c Cursor) setRaw(branches []cursorBranch) Cursor {
 	c.hasUnionRaw = false
 	if len(branches) == 1 {
@@ -762,6 +789,15 @@ func (w *prepWalk) prepCompatible(pn *prepNode, value any, excludeKey string, ha
 	return res
 }
 
+func hasNestedUnions(branches []*prepNode) bool {
+	for _, b := range branches {
+		if b != nil && b.closureHasUnions {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *prepWalk) prepCompatibleUncached(pn *prepNode, value any, excludeKey string, hasExclude bool, depth int) bool {
 	if pn.closureBoolFalse {
 		return false
@@ -793,7 +829,7 @@ func (w *prepWalk) prepCompatibleUncached(pn *prepNode, value any, excludeKey st
 		}
 		md := depth + pn.closureDepth[i]
 		if len(m.anyOf) > 0 {
-			if len(m.anyOf) > 1 && w.compatCache == nil {
+			if len(m.anyOf) > 2 && w.compatCache == nil && hasNestedUnions(m.anyOf) {
 				w.compatCache = make(map[prepCompatKey]bool, 16)
 			}
 			matched := false
@@ -811,7 +847,7 @@ func (w *prepWalk) prepCompatibleUncached(pn *prepNode, value any, excludeKey st
 			}
 		}
 		if len(m.oneOf) > 0 {
-			if len(m.oneOf) > 1 && w.compatCache == nil {
+			if len(m.oneOf) > 2 && w.compatCache == nil && hasNestedUnions(m.oneOf) {
 				w.compatCache = make(map[prepCompatKey]bool, 16)
 			}
 			matched := false
@@ -834,9 +870,10 @@ func (w *prepWalk) prepCompatibleUncached(pn *prepNode, value any, excludeKey st
 
 // expandNode inspects pn's Ref/AllOf closure and expands any AnyOf/OneOf unions
 // compatible with value (excluding excludeKey when hasExclude is true).
-func (w *prepWalk) expandNode(pn *prepNode, value any, excludeKey string, hasExclude bool, depth int, amb *bool) []cursorBranch {
+// Results are appended to dst.
+func (w *prepWalk) expandNode(dst []cursorBranch, pn *prepNode, value any, excludeKey string, hasExclude bool, depth int, amb *bool) []cursorBranch {
 	if pn == nil {
-		return nil
+		return dst
 	}
 	if !w.visitCost(depth, len(pn.closure)) {
 		return nil
@@ -854,10 +891,68 @@ func (w *prepWalk) expandNode(pn *prepNode, value any, excludeKey string, hasExc
 		return nil
 	}
 	if !pn.closureHasUnions {
-		return []cursorBranch{{single: pn}}
+		return appendUniqueBranch(dst, cursorBranch{single: pn})
 	}
 
-	cur := []cursorBranch{{single: pn}}
+	// Fast path for a pure single union wrapper (e.g. root anyOf of N versions):
+	// avoid merging pn into every branch via multiSlab; Cursor.Nodes still
+	// includes pn from raw when needed.
+	if pn.isPureSingleUnion {
+		branches := pn.anyOf
+		if len(branches) == 0 {
+			branches = pn.oneOf
+		}
+		if len(branches) > 2 && w.compatCache == nil && hasNestedUnions(branches) {
+			w.compatCache = make(map[prepCompatKey]bool, 16)
+		}
+		var possBuf [32]*prepNode
+		poss := possBuf[:0]
+		for _, b := range branches {
+			if w.prepCompatible(b, value, excludeKey, hasExclude, depth+1) {
+				poss = append(poss, b)
+			}
+			if w.err != nil {
+				return nil
+			}
+		}
+		if len(poss) > 1 {
+			*amb = true
+		}
+		if len(poss) == 0 {
+			return appendUniqueBranch(dst, cursorBranch{single: pn, unsatisfied: true})
+		}
+		for _, b := range poss {
+			if b.canonHops > 0 && !w.visitCost(depth+1+b.canonHops, b.canonHops) {
+				return nil
+			}
+			target := b.canon
+			td := depth + 1 + b.canonHops
+			if !target.closureHasUnions {
+				if !w.visitCost(td, len(target.closure)) {
+					return nil
+				}
+				if target.closureCyclic || td+target.closureMaxDepth > w.depth {
+					w.err = ErrBudget
+					return nil
+				}
+				if target.closureUnsupported {
+					w.err = ErrUnsupported
+					return nil
+				}
+				dst = appendUniqueBranch(dst, cursorBranch{single: target})
+				continue
+			}
+			dst = w.expandNode(dst, target, value, excludeKey, hasExclude, td, amb)
+			if w.err != nil {
+				return nil
+			}
+		}
+		return dst
+	}
+
+	var curBuf [1]cursorBranch
+	curBuf[0] = cursorBranch{single: pn}
+	cur := curBuf[:]
 	for i, m := range pn.closure {
 		if !m.hasUnions {
 			continue
@@ -871,10 +966,10 @@ func (w *prepWalk) expandNode(pn *prepNode, value any, excludeKey string, hasExc
 			if len(branches) == 0 {
 				continue
 			}
-			if len(branches) > 1 && w.compatCache == nil {
+			if len(branches) > 2 && w.compatCache == nil && hasNestedUnions(branches) {
 				w.compatCache = make(map[prepCompatKey]bool, 16)
 			}
-			var possBuf [8]*prepNode
+			var possBuf [32]*prepNode
 			poss := possBuf[:0]
 			for _, b := range branches {
 				if w.prepCompatible(b, value, excludeKey, hasExclude, md+1) {
@@ -893,7 +988,7 @@ func (w *prepWalk) expandNode(pn *prepNode, value any, excludeKey string, hasExc
 				}
 				continue
 			}
-			var subBuf [8]cursorBranch
+			var subBuf [32]cursorBranch
 			subs := subBuf[:0]
 			for _, b := range poss {
 				if b.canonHops > 0 && !w.visitCost(md+1+b.canonHops, b.canonHops) {
@@ -916,12 +1011,9 @@ func (w *prepWalk) expandNode(pn *prepNode, value any, excludeKey string, hasExc
 					subs = appendUniqueBranch(subs, cursorBranch{single: target})
 					continue
 				}
-				expanded := w.expandNode(target, value, excludeKey, hasExclude, td, amb)
+				subs = w.expandNode(subs, target, value, excludeKey, hasExclude, td, amb)
 				if w.err != nil {
 					return nil
-				}
-				for _, eb := range expanded {
-					subs = appendUniqueBranch(subs, eb)
 				}
 			}
 			next := make([]cursorBranch, 0, len(cur)*len(subs))
@@ -938,7 +1030,10 @@ func (w *prepWalk) expandNode(pn *prepNode, value any, excludeKey string, hasExc
 			cur = next
 		}
 	}
-	return cur
+	for _, eb := range cur {
+		dst = appendUniqueBranch(dst, eb)
+	}
+	return dst
 }
 
 func mergeBranches(a, b cursorBranch) cursorBranch {
@@ -970,55 +1065,62 @@ func mergeBranchesSlab(a, b cursorBranch, slab *[]*prepNode) cursorBranch {
 	return makeBranchSlab(nodes, unsat, slab)
 }
 
-func (w *prepWalk) expandRawBranches(rawCount int, rawAt func(int) cursorBranch, value any, excludeKey string, hasExclude bool, depth int, amb *bool) []cursorBranch {
-	if rawCount == 0 {
-		return nil
+func (w *prepWalk) expandRawBranches(dst []cursorBranch, raw []cursorBranch, value any, excludeKey string, hasExclude bool, depth int, amb *bool) []cursorBranch {
+	if len(raw) == 0 {
+		return dst
 	}
-	var outBuf [8]cursorBranch
-	out := outBuf[:0]
-	for i := range rawCount {
-		b := rawAt(i)
+	for _, b := range raw {
 		n := b.nodeCount()
 		if n == 0 {
-			out = appendUniqueBranch(out, b)
+			dst = appendUniqueBranch(dst, b)
 			continue
 		}
 		if n == 1 {
 			pn := b.single
-			expanded := w.expandNode(pn, value, excludeKey, hasExclude, depth, amb)
+			if !b.unsatisfied {
+				dst = w.expandNode(dst, pn, value, excludeKey, hasExclude, depth, amb)
+				if w.err != nil {
+					return nil
+				}
+				continue
+			}
+			var tmpBuf [32]cursorBranch
+			expanded := w.expandNode(tmpBuf[:0], pn, value, excludeKey, hasExclude, depth, amb)
 			if w.err != nil {
 				return nil
 			}
 			for _, eb := range expanded {
-				if b.unsatisfied {
-					eb.unsatisfied = true
-				}
-				out = appendUniqueBranch(out, eb)
+				eb.unsatisfied = true
+				dst = appendUniqueBranch(dst, eb)
 			}
 			continue
 		}
-		acc := []cursorBranch{{unsatisfied: b.unsatisfied}}
+		var accBuf [1]cursorBranch
+		accBuf[0] = cursorBranch{unsatisfied: b.unsatisfied}
+		acc := accBuf[:]
 		for j := range n {
-			expanded := w.expandNode(b.nodeAt(j), value, excludeKey, hasExclude, depth, amb)
+			var expBuf [32]cursorBranch
+			expanded := w.expandNode(expBuf[:0], b.nodeAt(j), value, excludeKey, hasExclude, depth, amb)
 			if w.err != nil {
 				return nil
 			}
 			next := make([]cursorBranch, 0, len(acc)*len(expanded))
+			multiSlab := make([]*prepNode, 0, len(acc)*len(expanded)*2)
 			for _, base := range acc {
 				for _, eb := range expanded {
 					if !w.visit(depth) {
 						return nil
 					}
-					next = appendUniqueBranch(next, mergeBranches(base, eb))
+					next = appendUniqueBranch(next, mergeBranchesSlab(base, eb, &multiSlab))
 				}
 			}
 			acc = next
 		}
 		for _, eb := range acc {
-			out = appendUniqueBranch(out, eb)
+			dst = appendUniqueBranch(dst, eb)
 		}
 	}
-	return out
+	return dst
 }
 
 func (c Cursor) needsReexpandForKey(key string) bool {
@@ -1091,7 +1193,8 @@ func (p *Prepared) rootWithWalk(w *prepWalk, value any) (Cursor, error) {
 		}, nil
 	}
 	amb := false
-	res := w.expandNode(target, value, "", false, startDepth, &amb)
+	var resBuf [32]cursorBranch
+	res := w.expandNode(resBuf[:0], target, value, "", false, startDepth, &amb)
 	if err := w.finish(); err != nil {
 		return Cursor{}, err
 	}
@@ -1130,20 +1233,31 @@ func (p *Prepared) atWithWalk(w *prepWalk, path []string, value any) (Cursor, er
 		return Cursor{}, w.finish()
 	}
 
-	curBranches := []cursorBranch{{single: target}}
+	var rawA, rawB [32]cursorBranch
+	rawA[0] = cursorBranch{single: target}
+	curBranches := rawA[:1]
+	useA := true
 	curVal := value
 	amb := false
 
 	for i, seg := range path {
+		var expBuf [32]cursorBranch
 		var expanded []cursorBranch
 		if _, isArr := curVal.([]any); isArr {
-			expanded = w.expandRawBranches(len(curBranches), func(idx int) cursorBranch { return curBranches[idx] }, curVal, "", false, depth, &amb)
+			expanded = w.expandRawBranches(expBuf[:0], curBranches, curVal, "", false, depth, &amb)
 		} else {
-			expanded = w.expandRawBranches(len(curBranches), func(idx int) cursorBranch { return curBranches[idx] }, curVal, seg, true, depth, &amb)
+			expanded = w.expandRawBranches(expBuf[:0], curBranches, curVal, seg, true, depth, &amb)
 		}
 		if w.err != nil {
 			return Cursor{}, w.finish()
 		}
+		var dst []cursorBranch
+		if useA {
+			dst = rawB[:0]
+		} else {
+			dst = rawA[:0]
+		}
+		useA = !useA
 		var nextBranches []cursorBranch
 		var nextDepth int
 		if arr, isArr := curVal.([]any); isArr {
@@ -1151,14 +1265,14 @@ func (p *Prepared) atWithWalk(w *prepWalk, path []string, value any) (Cursor, er
 			if err != nil {
 				idx = -1
 			}
-			nextBranches, nextDepth = stepBranchesItem(w, expanded, idx, depth)
+			nextBranches, nextDepth = stepBranchesItem(w, dst, expanded, idx, depth)
 			if idx >= 0 && idx < len(arr) {
 				curVal = arr[idx]
 			} else {
 				curVal = nil
 			}
 		} else {
-			nextBranches, nextDepth = stepBranchesProperty(w, expanded, seg, depth)
+			nextBranches, nextDepth = stepBranchesProperty(w, dst, expanded, seg, depth)
 			if obj, ok := curVal.(map[string]any); ok {
 				curVal = obj[seg]
 			} else {
@@ -1176,7 +1290,8 @@ func (p *Prepared) atWithWalk(w *prepWalk, path []string, value any) (Cursor, er
 	}
 
 	// Final expansion at target position (excludeKey = none).
-	res := w.expandRawBranches(len(curBranches), func(idx int) cursorBranch { return curBranches[idx] }, curVal, "", false, depth, &amb)
+	var resBuf [32]cursorBranch
+	res := w.expandRawBranches(resBuf[:0], curBranches, curVal, "", false, depth, &amb)
 	if err := w.finish(); err != nil {
 		return Cursor{}, err
 	}
@@ -1225,21 +1340,21 @@ func (c Cursor) Nodes() []*jsonschema.Schema {
 	if rc == 0 {
 		return []*jsonschema.Schema{}
 	}
-	if rc == 1 && c.oneRes.single != nil && len(c.oneRes.single.closure) == 1 {
+	if !c.hasUnionRaw && rc == 1 && c.oneRes.single != nil && len(c.oneRes.single.closure) == 1 {
 		return []*jsonschema.Schema{c.oneRes.single.schema}
 	}
-	var out []*jsonschema.Schema
+	out := make([]*jsonschema.Schema, 0, rc+1)
 	var seen map[*jsonschema.Schema]bool
 	add := func(s *jsonschema.Schema) {
 		if seen == nil {
-			if len(out) < 8 {
+			if len(out) < 32 {
 				if slices.Contains(out, s) {
 					return
 				}
 				out = append(out, s)
 				return
 			}
-			seen = make(map[*jsonschema.Schema]bool, len(out)+8)
+			seen = make(map[*jsonschema.Schema]bool, len(out)+16)
 			for _, x := range out {
 				seen[x] = true
 			}
@@ -1250,6 +1365,19 @@ func (c Cursor) Nodes() []*jsonschema.Schema {
 		seen[s] = true
 		out = append(out, s)
 	}
+	if c.hasUnionRaw {
+		rawCnt := c.rawCount()
+		for i := range rawCnt {
+			b := c.rawAt(i)
+			n := b.nodeCount()
+			for j := range n {
+				pn := b.nodeAt(j)
+				if pn.isPureSingleUnion {
+					add(pn.schema)
+				}
+			}
+		}
+	}
 	for i := range rc {
 		b := c.resAt(i)
 		n := b.nodeCount()
@@ -1259,9 +1387,6 @@ func (c Cursor) Nodes() []*jsonschema.Schema {
 				add(m.schema)
 			}
 		}
-	}
-	if out == nil {
-		return []*jsonschema.Schema{}
 	}
 	return out
 }
@@ -1312,9 +1437,7 @@ func prepChildArr(m *prepNode, i int) *prepNode {
 	return nil
 }
 
-func stepBranchesProperty(w *prepWalk, branches []cursorBranch, key string, depth int) ([]cursorBranch, int) {
-	var outBuf [8]cursorBranch
-	out := outBuf[:0]
+func stepBranchesProperty(w *prepWalk, out []cursorBranch, branches []cursorBranch, key string, depth int) ([]cursorBranch, int) {
 	nextDepth := depth + 1
 	for _, b := range branches {
 		n := b.nodeCount()
@@ -1350,9 +1473,7 @@ func stepBranchesProperty(w *prepWalk, branches []cursorBranch, key string, dept
 	return out, nextDepth
 }
 
-func stepBranchesItem(w *prepWalk, branches []cursorBranch, index int, depth int) ([]cursorBranch, int) {
-	var outBuf [8]cursorBranch
-	out := outBuf[:0]
+func stepBranchesItem(w *prepWalk, out []cursorBranch, branches []cursorBranch, index int, depth int) ([]cursorBranch, int) {
 	nextDepth := depth + 1
 	for _, b := range branches {
 		n := b.nodeCount()
@@ -1444,25 +1565,25 @@ func (c Cursor) StepProperty(ctx context.Context, key string, childValue any, li
 
 	w := newPrepWalk(ctx, limits)
 	amb := c.ambiguous
+	var oneBuf [1]cursorBranch
+	var activeBuf [32]cursorBranch
 	var active []cursorBranch
 	if c.needsReexpandForKey(key) {
-		active = w.expandRawBranches(c.rawCount(), c.rawAt, c.value, key, true, c.depth, &amb)
+		var rawOne [1]cursorBranch
+		active = w.expandRawBranches(activeBuf[:0], c.rawSlice(&rawOne), c.value, key, true, c.depth, &amb)
 		if w.err != nil {
 			return Cursor{}, w.finish()
 		}
 	} else {
-		rc := c.resCount()
-		var buf [8]cursorBranch
-		active = buf[:0]
-		for i := range rc {
-			active = append(active, c.resAt(i))
-		}
+		active = c.resSlice(&oneBuf)
 	}
-	nextRaw, nextDepth := stepBranchesProperty(&w, active, key, c.depth)
+	var nextRawBuf [32]cursorBranch
+	nextRaw, nextDepth := stepBranchesProperty(&w, nextRawBuf[:0], active, key, c.depth)
 	if w.err != nil {
 		return Cursor{}, w.finish()
 	}
-	nextRes := w.expandRawBranches(len(nextRaw), func(i int) cursorBranch { return nextRaw[i] }, childValue, "", false, nextDepth, &amb)
+	var nextResBuf [32]cursorBranch
+	nextRes := w.expandRawBranches(nextResBuf[:0], nextRaw, childValue, "", false, nextDepth, &amb)
 	if err := w.finish(); err != nil {
 		return Cursor{}, err
 	}
@@ -1531,17 +1652,15 @@ func (c Cursor) StepItem(ctx context.Context, index int, childValue any, limits 
 
 	w := newPrepWalk(ctx, limits)
 	amb := c.ambiguous
-	rc := c.resCount()
-	var buf [8]cursorBranch
-	active := buf[:0]
-	for i := range rc {
-		active = append(active, c.resAt(i))
-	}
-	nextRaw, nextDepth := stepBranchesItem(&w, active, index, c.depth)
+	var oneBuf [1]cursorBranch
+	active := c.resSlice(&oneBuf)
+	var nextRawBuf [32]cursorBranch
+	nextRaw, nextDepth := stepBranchesItem(&w, nextRawBuf[:0], active, index, c.depth)
 	if w.err != nil {
 		return Cursor{}, w.finish()
 	}
-	nextRes := w.expandRawBranches(len(nextRaw), func(i int) cursorBranch { return nextRaw[i] }, childValue, "", false, nextDepth, &amb)
+	var nextResBuf [32]cursorBranch
+	nextRes := w.expandRawBranches(nextResBuf[:0], nextRaw, childValue, "", false, nextDepth, &amb)
 	if err := w.finish(); err != nil {
 		return Cursor{}, err
 	}
@@ -1595,7 +1714,7 @@ func (w *prepWalk) checkZeroPathAllowed(pn *prepNode, childVal any, depth int) b
 			if len(branches) == 0 {
 				continue
 			}
-			if len(branches) > 1 && w.compatCache == nil {
+			if len(branches) > 2 && w.compatCache == nil && hasNestedUnions(branches) {
 				w.compatCache = make(map[prepCompatKey]bool, 16)
 			}
 			matched := false
@@ -1711,7 +1830,9 @@ func (c Cursor) AllowsKey(ctx context.Context, key string, limits Limits) (bool,
 	}
 	if c.needsReexpandForKey(key) {
 		amb := c.ambiguous
-		active := w.expandRawBranches(c.rawCount(), c.rawAt, c.value, key, true, c.depth, &amb)
+		var rawOne [1]cursorBranch
+		var activeBuf [32]cursorBranch
+		active := w.expandRawBranches(activeBuf[:0], c.rawSlice(&rawOne), c.value, key, true, c.depth, &amb)
 		if w.err != nil {
 			return false, w.finish()
 		}
@@ -1902,19 +2023,18 @@ func (c Cursor) propertiesWithWalk(w *prepWalk) ([]PropertyInfo, error) {
 		}
 
 		// General path (handles multi-branch unions, allOf, closedAddl, excludeKey).
+		var oneBuf [1]cursorBranch
+		var activeBuf [32]cursorBranch
 		var active []cursorBranch
 		if c.needsReexpandForKey(name) {
 			amb := c.ambiguous
-			active = w.expandRawBranches(c.rawCount(), c.rawAt, c.value, name, true, c.depth, &amb)
+			var rawOne [1]cursorBranch
+			active = w.expandRawBranches(activeBuf[:0], c.rawSlice(&rawOne), c.value, name, true, c.depth, &amb)
 			if w.err != nil {
 				return nil, w.finish()
 			}
 		} else {
-			var buf [8]cursorBranch
-			active = buf[:0]
-			for i := range rc {
-				active = append(active, c.resAt(i))
-			}
+			active = c.resSlice(&oneBuf)
 		}
 
 		allowed := false
@@ -1931,12 +2051,14 @@ func (c Cursor) propertiesWithWalk(w *prepWalk) ([]PropertyInfo, error) {
 			continue
 		}
 
-		stepped, nextDepth := stepBranchesProperty(w, active, name, c.depth)
+		var steppedBuf [32]cursorBranch
+		stepped, nextDepth := stepBranchesProperty(w, steppedBuf[:0], active, name, c.depth)
 		if w.err != nil {
 			return nil, w.finish()
 		}
 		amb := c.ambiguous
-		resolved := w.expandRawBranches(len(stepped), func(i int) cursorBranch { return stepped[i] }, childVal, "", false, nextDepth, &amb)
+		var resolvedBuf [32]cursorBranch
+		resolved := w.expandRawBranches(resolvedBuf[:0], stepped, childVal, "", false, nextDepth, &amb)
 		if w.err != nil {
 			return nil, w.finish()
 		}
@@ -1946,6 +2068,15 @@ func (c Cursor) propertiesWithWalk(w *prepWalk) ([]PropertyInfo, error) {
 		var desc string
 		var def *any
 		deprecated := false
+		for _, sb := range stepped {
+			n := sb.nodeCount()
+			for j := range n {
+				pn := sb.nodeAt(j)
+				if pn.isPureSingleUnion && !slices.Contains(nodeSlab[start:], pn.schema) {
+					nodeSlab = append(nodeSlab, pn.schema)
+				}
+			}
+		}
 		for _, rb := range resolved {
 			unionMask |= branchTypeMask(rb)
 			n := rb.nodeCount()
@@ -1993,8 +2124,8 @@ func Properties(ctx context.Context, root *jsonschema.Schema, path []string, val
 	w := newWalk(ctx, limits)
 	var ns []*jsonschema.Schema
 	amb := false
-	var seen map[compatKey]bool
-	w.nodes(root, path, value, 0, &ns, &amb, &seen)
+	var seen seenSet
+	w.nodes(root, path, value, 0, &ns, &amb, &seen, false, false)
 	if err := w.finish(); err != nil {
 		return nil, false, err
 	}
@@ -2041,20 +2172,16 @@ func Properties(ctx context.Context, root *jsonschema.Schema, path []string, val
 		if w.compatCache != nil {
 			clear(w.compatCache)
 		}
-		if w.checkCache != nil {
-			clear(w.checkCache)
-		}
-		if w.typesCache != nil {
-			clear(w.typesCache)
-		}
-		allowed := w.checkPath(root, childPath, value, nil, false, 0)
+		w.checkCache.clear()
+		w.typesCache.clear()
+		allowed := w.checkPath(root, childPath, value, nil, false, 0, false, false)
 		if w.err != nil {
 			return nil, false, w.finish()
 		}
 		if !allowed {
 			continue
 		}
-		mask, ok := w.types(root, childPath, value, 0)
+		mask, ok := w.types(root, childPath, value, 0, false, false)
 		if w.err != nil {
 			return nil, false, w.finish()
 		}
@@ -2064,8 +2191,8 @@ func Properties(ctx context.Context, root *jsonschema.Schema, path []string, val
 		}
 		var childNodes []*jsonschema.Schema
 		childAmb := false
-		var childSeen map[compatKey]bool
-		w.nodes(root, childPath, value, 0, &childNodes, &childAmb, &childSeen)
+		var childSeen seenSet
+		w.nodes(root, childPath, value, 0, &childNodes, &childAmb, &childSeen, false, false)
 		if w.err != nil {
 			return nil, false, w.finish()
 		}

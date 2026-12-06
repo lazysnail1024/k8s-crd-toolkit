@@ -1,11 +1,14 @@
-// Package schemacompile compiles JSON Schema bytes into deduplicated
-// jsonschema/v6 graphs using slab allocation, singleton leaf schemas, and
-// raw-JSON subtree pointer sharing, falling back to jsonschema.NewCompiler
-// for unsupported dialects or keywords.
+// Package schemacompile compiles JSON Schema documents into jsonschema/v6
+// graphs using a single-pass forward-cursor parser, slab allocation, and
+// optional cross-document $defs caching, falling back transparently to an
+// offline Draft 2020-12 jsonschema.NewCompiler for unsupported dialects or
+// keywords.
 package schemacompile
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"math/big"
 	"reflect"
 	"regexp"
@@ -21,26 +24,68 @@ const draft2020Version = 2020
 var (
 	boolTrue       = true
 	boolFalse      = false
-	singletonTrue  = &jsonschema.Schema{DraftVersion: draft2020Version, Bool: &boolTrue}
-	singletonFalse = &jsonschema.Schema{DraftVersion: draft2020Version, Bool: &boolFalse}
-	singletonEmpty = &jsonschema.Schema{DraftVersion: draft2020Version}
-	singletonTypes map[string]*jsonschema.Schema
+	boxedTrue  any = true
+	boxedFalse any = false
+	boxedNil   any = nil
+
+	singleTypePtrs map[string]*jsonschema.Types
+	smallInts      [256]int
+	smallIntStrs   [256]string
+	ratZero        = big.NewRat(0, 1)
+	ratOne         = big.NewRat(1, 1)
+
+	smallEnumMu    sync.RWMutex
+	smallEnumCache = make(map[string]*jsonschema.Enum, 64)
 )
 
+const maxSmallEnumCacheEntries = 256
+const maxSmallEnumRawLen = 256
+
 func init() {
-	singletonTypes = make(map[string]*jsonschema.Schema, 7)
+	singleTypePtrs = make(map[string]*jsonschema.Types, 7)
 	for _, name := range []string{"null", "boolean", "number", "integer", "string", "array", "object"} {
 		t := new(jsonschema.Types)
 		t.Add(name)
-		singletonTypes[name] = &jsonschema.Schema{
-			DraftVersion: draft2020Version,
-			Types:        t,
-		}
+		singleTypePtrs[name] = t
+	}
+	for i := range smallInts {
+		smallInts[i] = i
+		smallIntStrs[i] = strconv.Itoa(i)
 	}
 }
 
-// Cache safely shares compiled $ref-free subtrees, cross-document $defs,
-// enums, and regular expressions across multiple Compile calls.
+func smallItoa(i int) string {
+	if i >= 0 && i < len(smallIntStrs) {
+		return smallIntStrs[i]
+	}
+	return strconv.Itoa(i)
+}
+
+func boxAny(v any) *any {
+	switch x := v.(type) {
+	case nil:
+		return &boxedNil
+	case bool:
+		if x {
+			return &boxedTrue
+		}
+		return &boxedFalse
+	default:
+		out := v
+		return &out
+	}
+}
+
+// offlineLoader rejects all external schema URL loads to preserve the
+// toolkit's offline / no-network and no-filesystem-read boundaries.
+type offlineLoader struct{}
+
+func (offlineLoader) Load(url string) (any, error) {
+	return nil, fmt.Errorf("schemacompile: external schema loading is disabled for %s", url)
+}
+
+// Cache safely shares compiled cross-document $defs, enums, and regular
+// expressions across multiple Compile / CompileValue calls.
 type Cache struct {
 	mu       sync.RWMutex
 	subtrees map[string]*jsonschema.Schema
@@ -57,18 +102,42 @@ func NewCache() *Cache {
 	}
 }
 
-// Compile compiles raw JSON Schema bytes into a *jsonschema.Schema.
-// Common Draft 2020-12 schemas use a fast slab-allocated deduplicating
-// compiler; unsupported dialects, external references, or complex keywords
-// fall back transparently to jsonschema.NewCompiler.
-func Compile(url string, raw []byte) (*jsonschema.Schema, error) {
-	return (*Cache)(nil).Compile(url, raw)
+// Options configures compilation behavior for CompileWithOptions.
+type Options struct {
+	// DeduplicateSubtrees shares a single *jsonschema.Schema pointer for
+	// identical inline subschemas within a document using a single-pass
+	// prefix-indexed matcher. This significantly reduces compile time, heap
+	// usage, and GC pressure on large flattened CRD schemas without $defs;
+	// deduplicated inline subschemas retain the Location of their first
+	// occurrence rather than distinct per-path Locations.
+	//
+	// When false (the default for Compile and CompileValue), every inline
+	// node receives its exact jsonschema/v6 JSON Pointer Location.
+	DeduplicateSubtrees bool
 }
 
-// Compile compiles raw JSON Schema bytes using c to share identical subtrees,
+// Compile compiles raw JSON Schema bytes into a *jsonschema.Schema, preserving
+// exact jsonschema/v6 JSON Pointer Locations on every node. Unsupported
+// dialects, external references, or complex keywords fall back transparently
+// to an offline Draft 2020-12 jsonschema.NewCompiler.
+func Compile(url string, raw []byte) (*jsonschema.Schema, error) {
+	return (*Cache)(nil).CompileWithOptions(url, raw, Options{})
+}
+
+// CompileWithOptions compiles raw JSON Schema bytes with the given Options.
+func CompileWithOptions(url string, raw []byte, opts Options) (*jsonschema.Schema, error) {
+	return (*Cache)(nil).CompileWithOptions(url, raw, opts)
+}
+
+// Compile compiles raw JSON Schema bytes using c to share identical $defs,
 // enums, and regular expressions across schemas.
 func (c *Cache) Compile(url string, raw []byte) (*jsonschema.Schema, error) {
-	if s, ok := c.tryFastCompile(url, raw); ok {
+	return c.CompileWithOptions(url, raw, Options{})
+}
+
+// CompileWithOptions compiles raw JSON Schema bytes using c and opts.
+func (c *Cache) CompileWithOptions(url string, raw []byte, opts Options) (*jsonschema.Schema, error) {
+	if s, ok := c.tryFastCompile(url, raw, opts); ok {
 		return s, nil
 	}
 	return fallbackCompile(url, raw)
@@ -79,67 +148,261 @@ func fallbackCompile(url string, raw []byte) (*jsonschema.Schema, error) {
 	if err != nil {
 		return nil, err
 	}
+	return fallbackCompileValue(url, val)
+}
+
+func fallbackCompileValue(url string, val any) (*jsonschema.Schema, error) {
 	comp := jsonschema.NewCompiler()
+	comp.DefaultDraft(jsonschema.Draft2020)
+	comp.UseLoader(offlineLoader{})
 	if err := comp.AddResource(url, val); err != nil {
 		return nil, err
 	}
 	return comp.Compile(url)
 }
 
-type byteSpan struct {
+// hasURIScheme checks whether u is an absolute URI with an RFC 3986 scheme and
+// no fragment, excluding Windows drive-letter paths (e.g. "C:\...").
+func hasURIScheme(u string) bool {
+	if u == "" || strings.IndexByte(u, '#') >= 0 {
+		return false
+	}
+	if len(u) >= 3 && u[1] == ':' && u[2] == '\\' {
+		return false
+	}
+	c0 := u[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
+		return false
+	}
+	for i := 1; i < len(u); i++ {
+		c := u[i]
+		if c == ':' {
+			return true
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return false
+}
+
+func isDraft2020URL(s string) bool {
+	s = strings.TrimSuffix(s, "#")
+	return s == "https://json-schema.org/draft/2020-12/schema" || s == "http://json-schema.org/draft/2020-12/schema"
+}
+
+func isValidFastID(id string) bool {
+	if id == "" || strings.IndexByte(id, '#') >= 0 {
+		return false
+	}
+	for i := range len(id) {
+		if id[i] <= ' ' || id[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+type rawSpan struct {
 	start, end int
 	kind       byte
 }
 
-type fastCompiler struct {
-	url           string
-	raw           []byte
-	cache         *Cache
-	defsRaw       map[string]byteSpan
-	defsCompiled  map[string]*jsonschema.Schema
-	defsInProg    map[string]bool
-	localSubtrees map[string]*jsonschema.Schema
-	localEnums    map[string]*jsonschema.Enum
-	localRegexps  map[string]*regexp.Regexp
-	slab          []jsonschema.Schema
-	rootSchema    *jsonschema.Schema
-	rootCyclic    bool
+type pendingRef struct {
+	owner   *jsonschema.Schema
+	defName string
 }
 
-func (fc *fastCompiler) allocSchema() *jsonschema.Schema {
-	if len(fc.slab) == 0 {
-		fc.slab = make([]jsonschema.Schema, 256)
+type locFixup struct {
+	s        *jsonschema.Schema
+	off, end int
+}
+
+const locChunkLimit = 64 * 1024
+
+type schemaAlloc struct {
+	slab            []jsonschema.Schema
+	nextSlabSize    int
+	schemaSliceSlab []*jsonschema.Schema
+	strSliceSlab    []string
+	intSlab         []int
+	pathBuf         []byte
+	locBuf          []byte
+	locFixups       []locFixup
+}
+
+func (a *schemaAlloc) initPath(baseURL string) {
+	a.nextSlabSize = 64
+	a.pathBuf = make([]byte, 0, len(baseURL)+128)
+	a.pathBuf = append(a.pathBuf, baseURL...)
+	a.pathBuf = append(a.pathBuf, '#')
+	a.locBuf = make([]byte, 0, 4096)
+	a.locFixups = make([]locFixup, 0, 64)
+}
+
+func (a *schemaAlloc) allocSchema() *jsonschema.Schema {
+	if len(a.slab) == 0 {
+		sz := a.nextSlabSize
+		if sz <= 0 {
+			sz = 64
+		}
+		a.slab = make([]jsonschema.Schema, sz)
+		if sz < 256 {
+			a.nextSlabSize = sz * 2
+		}
 	}
-	s := &fc.slab[0]
-	fc.slab = fc.slab[1:]
+	s := &a.slab[0]
+	a.slab = a.slab[1:]
 	s.DraftVersion = draft2020Version
-	s.Location = fc.url
+	off := len(a.locBuf)
+	a.locBuf = append(a.locBuf, a.pathBuf...)
+	a.locFixups = append(a.locFixups, locFixup{s: s, off: off, end: len(a.locBuf)})
+	if len(a.locBuf) >= locChunkLimit {
+		a.flushLocations()
+	}
 	return s
 }
 
-func (fc *fastCompiler) compileEnum(rawArr []byte) (*jsonschema.Enum, bool) {
-	key := string(rawArr)
-	if e, ok := fc.localEnums[key]; ok {
-		return e, true
+func (a *schemaAlloc) flushLocations() {
+	if len(a.locFixups) == 0 {
+		return
 	}
-	if fc.cache != nil {
-		fc.cache.mu.RLock()
-		e, ok := fc.cache.enums[key]
-		fc.cache.mu.RUnlock()
-		if ok {
-			fc.localEnums[key] = e
+	chunk := string(a.locBuf)
+	for _, f := range a.locFixups {
+		f.s.Location = chunk[f.off:f.end]
+	}
+	a.locBuf = a.locBuf[:0]
+	a.locFixups = a.locFixups[:0]
+}
+
+func (a *schemaAlloc) allocInt(n int) *int {
+	if n >= 0 && n < len(smallInts) {
+		return &smallInts[n]
+	}
+	if len(a.intSlab) == 0 {
+		a.intSlab = make([]int, 256)
+	}
+	p := &a.intSlab[0]
+	a.intSlab = a.intSlab[1:]
+	*p = n
+	return p
+}
+
+func (a *schemaAlloc) copySchemaSlice(items []*jsonschema.Schema) []*jsonschema.Schema {
+	n := len(items)
+	if n == 0 {
+		return nil
+	}
+	if n > len(a.schemaSliceSlab) {
+		sz := 512
+		if n > sz {
+			sz = n
+		}
+		a.schemaSliceSlab = make([]*jsonschema.Schema, sz)
+	}
+	out := a.schemaSliceSlab[:n:n]
+	copy(out, items)
+	a.schemaSliceSlab = a.schemaSliceSlab[n:]
+	return out
+}
+
+func (a *schemaAlloc) copyStringSlice(items []string) []string {
+	n := len(items)
+	if n == 0 {
+		return nil
+	}
+	if n > len(a.strSliceSlab) {
+		sz := 512
+		if n > sz {
+			sz = n
+		}
+		a.strSliceSlab = make([]string, sz)
+	}
+	out := a.strSliceSlab[:n:n]
+	copy(out, items)
+	a.strSliceSlab = a.strSliceSlab[n:]
+	return out
+}
+
+const dedupPrefixLen = 40
+
+type dedupEntry struct {
+	start, end int
+	schema     *jsonschema.Schema
+}
+
+type dedupBucket struct {
+	first dedupEntry
+	extra []dedupEntry
+}
+
+type fastCompiler struct {
+	schemaAlloc
+	url          string
+	src          string
+	cache        *Cache
+	dedup        bool
+	dedupPrefix  map[string]dedupBucket
+	dedupEmpty   *jsonschema.Schema
+	dedupTrue    *jsonschema.Schema
+	dedupFalse   *jsonschema.Schema
+	dedupTypes   map[string]*jsonschema.Schema
+	defsRaw      map[string]rawSpan
+	defsCompiled map[string]*jsonschema.Schema
+	defsInProg   map[string]bool
+	pendingRefs  []pendingRef
+	localEnums   map[string]*jsonschema.Enum
+	localRegexps map[string]*regexp.Regexp
+	rootSchema   *jsonschema.Schema
+	rootSeenDefs bool
+}
+
+func (fc *fastCompiler) compileEnum(rawArr string) (*jsonschema.Enum, bool) {
+	if fc.localEnums != nil {
+		if e, ok := fc.localEnums[rawArr]; ok {
 			return e, true
 		}
 	}
-	// Compile via jsonschema.NewCompiler so unexported Enum.types is exact.
+	if fc.cache != nil {
+		fc.cache.mu.RLock()
+		e, ok := fc.cache.enums[rawArr]
+		fc.cache.mu.RUnlock()
+		if ok {
+			if fc.localEnums == nil {
+				fc.localEnums = make(map[string]*jsonschema.Enum, 16)
+			}
+			fc.localEnums[rawArr] = e
+			return e, true
+		}
+	}
+	if len(rawArr) <= maxSmallEnumRawLen {
+		smallEnumMu.RLock()
+		e, ok := smallEnumCache[rawArr]
+		smallEnumMu.RUnlock()
+		if ok {
+			if fc.localEnums == nil {
+				fc.localEnums = make(map[string]*jsonschema.Enum, 16)
+			}
+			fc.localEnums[rawArr] = e
+			return e, true
+		}
+	}
+	// Compile via offline jsonschema.NewCompiler so unexported Enum.types is exact.
 	var buf bytes.Buffer
 	buf.Grow(len(rawArr) + 10)
 	buf.WriteString(`{"enum":`)
-	buf.Write(rawArr)
+	buf.WriteString(rawArr)
 	buf.WriteByte('}')
 	s, err := fallbackCompile("urn:schemacompile:enum", buf.Bytes())
 	if err != nil || s.Enum == nil {
 		return nil, false
+	}
+	if fc.localEnums == nil {
+		fc.localEnums = make(map[string]*jsonschema.Enum, 16)
+	}
+	key := rawArr
+	if fc.cache != nil || len(rawArr) <= maxSmallEnumRawLen {
+		key = strings.Clone(rawArr)
 	}
 	fc.localEnums[key] = s.Enum
 	if fc.cache != nil {
@@ -147,18 +410,30 @@ func (fc *fastCompiler) compileEnum(rawArr []byte) (*jsonschema.Enum, bool) {
 		fc.cache.enums[key] = s.Enum
 		fc.cache.mu.Unlock()
 	}
+	if len(rawArr) <= maxSmallEnumRawLen {
+		smallEnumMu.Lock()
+		if len(smallEnumCache) < maxSmallEnumCacheEntries {
+			smallEnumCache[key] = s.Enum
+		}
+		smallEnumMu.Unlock()
+	}
 	return s.Enum, true
 }
 
 func (fc *fastCompiler) compileRegexp(pat string) (*regexp.Regexp, bool) {
-	if re, ok := fc.localRegexps[pat]; ok {
-		return re, true
+	if fc.localRegexps != nil {
+		if re, ok := fc.localRegexps[pat]; ok {
+			return re, true
+		}
 	}
 	if fc.cache != nil {
 		fc.cache.mu.RLock()
 		re, ok := fc.cache.regexps[pat]
 		fc.cache.mu.RUnlock()
 		if ok {
+			if fc.localRegexps == nil {
+				fc.localRegexps = make(map[string]*regexp.Regexp, 16)
+			}
 			fc.localRegexps[pat] = re
 			return re, true
 		}
@@ -167,121 +442,244 @@ func (fc *fastCompiler) compileRegexp(pat string) (*regexp.Regexp, bool) {
 	if err != nil {
 		return nil, false
 	}
-	fc.localRegexps[pat] = re
+	if fc.localRegexps == nil {
+		fc.localRegexps = make(map[string]*regexp.Regexp, 16)
+	}
+	key := pat
+	if fc.cache != nil {
+		key = strings.Clone(pat)
+	}
+	fc.localRegexps[key] = re
 	if fc.cache != nil {
 		fc.cache.mu.Lock()
-		fc.cache.regexps[pat] = re
+		fc.cache.regexps[key] = re
 		fc.cache.mu.Unlock()
 	}
 	return re, true
 }
 
-func isDraft2020URL(s string) bool {
-	s = strings.TrimSuffix(s, "#")
-	return s == "https://json-schema.org/draft/2020-12/schema" || s == "http://json-schema.org/draft/2020-12/schema"
-}
-
-func (c *Cache) tryFastCompile(url string, raw []byte) (*jsonschema.Schema, bool) {
-	if url == "" || len(raw) == 0 {
+func (c *Cache) tryFastCompile(url string, raw []byte, opts Options) (*jsonschema.Schema, bool) {
+	if !hasURIScheme(url) || len(raw) == 0 {
 		return nil, false
 	}
-	start, end, kind, ok := scanValue(raw, 0, 0)
-	if !ok || skipWS(raw, end) != len(raw) {
+	src := string(raw)
+	i := skipWS(src, 0)
+	n := len(src)
+	if i >= n {
 		return nil, false
 	}
-	if kind == 't' {
-		return singletonTrue, true
-	}
-	if kind == 'f' {
-		return singletonFalse, true
-	}
-	if kind != '{' {
+	switch src[i] {
+	case 't':
+		if i+4 <= n && src[i:i+4] == "true" && skipWS(src, i+4) == n {
+			return &jsonschema.Schema{DraftVersion: draft2020Version, Location: url + "#", Bool: &boolTrue}, true
+		}
+		return nil, false
+	case 'f':
+		if i+5 <= n && src[i:i+5] == "false" && skipWS(src, i+5) == n {
+			return &jsonschema.Schema{DraftVersion: draft2020Version, Location: url + "#", Bool: &boolFalse}, true
+		}
+		return nil, false
+	case '{':
+	default:
 		return nil, false
 	}
 
 	fc := &fastCompiler{
-		url:           url,
-		raw:           raw,
-		cache:         c,
-		localSubtrees: make(map[string]*jsonschema.Schema, 64),
-		localEnums:    make(map[string]*jsonschema.Enum, 16),
-		localRegexps:  make(map[string]*regexp.Regexp, 16),
+		url:   url,
+		src:   src,
+		cache: c,
+		dedup: opts.DeduplicateSubtrees,
 	}
-
-	// Pass 1 on root object: verify $schema dialect and index top-level $defs.
-	validRoot := forEachObjectField(raw, start, end, func(ks, ke int, kEsc bool, vs, ve int, vk byte) bool {
-		key, ok := decodeJSONString(raw, ks, ke, kEsc)
-		if !ok {
-			return false
-		}
-		switch key {
-		case "$schema":
-			if vk != '"' {
-				return false
-			}
-			_, esc, ok := scanString(raw, vs)
-			if !ok {
-				return false
-			}
-			s, ok := decodeJSONString(raw, vs, ve, esc)
-			return ok && isDraft2020URL(s)
-		case "$defs":
-			if vk != '{' {
-				return false
-			}
-			fc.defsRaw = make(map[string]byteSpan, 32)
-			return forEachObjectField(raw, vs, ve, func(dks, dke int, dkEsc bool, dvs, dve int, dvk byte) bool {
-				name, ok := decodeJSONString(raw, dks, dke, dkEsc)
-				if !ok {
-					return false
-				}
-				fc.defsRaw[name] = byteSpan{start: dvs, end: dve, kind: dvk}
-				return true
-			})
-		}
-		return true
-	})
-	if !validRoot {
-		return nil, false
+	if fc.dedup {
+		fc.dedupPrefix = make(map[string]dedupBucket, 64)
+		fc.dedupTypes = make(map[string]*jsonschema.Schema, 7)
 	}
-	if len(fc.defsRaw) > 0 {
-		fc.defsCompiled = make(map[string]*jsonschema.Schema, len(fc.defsRaw))
-		fc.defsInProg = make(map[string]bool, 8)
-	}
+	fc.initPath(url)
 
 	fc.rootSchema = fc.allocSchema()
-	if !fc.compileObjectInto(fc.rootSchema, start, end, true, 0) {
+	next, ok := fc.compileObjectAt(fc.rootSchema, i, true, 0)
+	if !ok || skipWS(src, next) != n {
 		return nil, false
 	}
-	for name := range fc.defsRaw {
-		if _, done := fc.defsCompiled[name]; !done {
-			if _, ok := fc.compileDef(name, 0); !ok {
-				return nil, false
+
+	// If Cache is enabled and root had $defs, compile all $defs through Cache
+	// (using isolated per-def string copies on cache miss so Cache never pins src).
+	if len(fc.defsRaw) > 0 {
+		if fc.defsCompiled == nil {
+			fc.defsCompiled = make(map[string]*jsonschema.Schema, len(fc.defsRaw))
+		}
+		fc.defsInProg = make(map[string]bool, 8)
+		for name := range fc.defsRaw {
+			if _, done := fc.defsCompiled[name]; !done {
+				if _, ok := fc.compileDefCached(name, 0); !ok {
+					return nil, false
+				}
 			}
 		}
 	}
+
+	// Patch all deferred #/$defs/<name> references collected during the single pass.
+	for _, pr := range fc.pendingRefs {
+		target, exists := fc.defsCompiled[pr.defName]
+		if !exists {
+			return nil, false
+		}
+		pr.owner.Ref = target
+	}
+
+	fc.flushLocations()
 	return fc.rootSchema, true
 }
 
-func (fc *fastCompiler) resolveRef(ref string, depth int) (*jsonschema.Schema, bool) {
-	if ref == "#" {
-		fc.rootCyclic = true
-		return fc.rootSchema, true
+func (fc *fastCompiler) bindRef(owner *jsonschema.Schema, refStr string) bool {
+	if refStr == "#" {
+		owner.Ref = fc.rootSchema
+		return true
 	}
-	name, ok := strings.CutPrefix(ref, "#/$defs/")
-	if !ok || name == "" || strings.IndexByte(name, '/') >= 0 || strings.IndexByte(name, '%') >= 0 {
-		return nil, false
+	name, ok := decodeDefRef(refStr)
+	if !ok {
+		return false
 	}
-	if strings.IndexByte(name, '~') >= 0 {
-		name, ok = unescapePointerToken(name)
-		if !ok {
-			return nil, false
+	if fc.defsCompiled != nil {
+		if target, exists := fc.defsCompiled[name]; exists {
+			owner.Ref = target
+			return true
 		}
 	}
-	return fc.compileDef(name, depth)
+	fc.pendingRefs = append(fc.pendingRefs, pendingRef{owner: owner, defName: name})
+	return true
 }
 
-func (fc *fastCompiler) compileDef(name string, depth int) (*jsonschema.Schema, bool) {
+// parseDefsDirect compiles the root "$defs" object in a single forward pass
+// when no cross-document Cache is active.
+func (fc *fastCompiler) parseDefsDirect(i int, depth int) (int, bool) {
+	s := fc.src
+	n := len(s)
+	if i >= n || s[i] != '{' {
+		return 0, false
+	}
+	if fc.defsCompiled == nil {
+		fc.defsCompiled = make(map[string]*jsonschema.Schema, 32)
+	}
+	i = skipWS(s, i+1)
+	if i < n && s[i] == '}' {
+		return i + 1, true
+	}
+	baseMark := len(fc.pathBuf)
+	fc.pathBuf = append(fc.pathBuf, "/$defs/"...)
+	prefixMark := len(fc.pathBuf)
+	for {
+		name, next, ok := parseString(s, i)
+		if !ok {
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			return 0, false
+		}
+		i = skipWS(s, next)
+		if i >= n || s[i] != ':' {
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			return 0, false
+		}
+		i = skipWS(s, i+1)
+		if i >= n {
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			return 0, false
+		}
+		fc.pathBuf = appendEscapedPointerToken(fc.pathBuf[:prefixMark], name)
+		slot := fc.allocSchema()
+		fc.defsCompiled[name] = slot
+		switch s[i] {
+		case 't':
+			if i+4 > n || s[i:i+4] != "true" {
+				fc.pathBuf = fc.pathBuf[:baseMark]
+				return 0, false
+			}
+			slot.Bool = &boolTrue
+			i += 4
+		case 'f':
+			if i+5 > n || s[i:i+5] != "false" {
+				fc.pathBuf = fc.pathBuf[:baseMark]
+				return 0, false
+			}
+			slot.Bool = &boolFalse
+			i += 5
+		case '{':
+			i, ok = fc.compileObjectAt(slot, i, false, depth+1)
+			if !ok {
+				fc.pathBuf = fc.pathBuf[:baseMark]
+				return 0, false
+			}
+		default:
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			return 0, false
+		}
+		i = skipWS(s, i)
+		if i >= n {
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			return 0, false
+		}
+		if s[i] == ',' {
+			i = skipWS(s, i+1)
+			continue
+		}
+		if s[i] == '}' {
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			return i + 1, true
+		}
+		fc.pathBuf = fc.pathBuf[:baseMark]
+		return 0, false
+	}
+}
+
+// indexDefsForCache records byte spans of each root "$defs" entry so
+// cross-document Cache lookups can skip parsing cached definitions entirely.
+func (fc *fastCompiler) indexDefsForCache(i int) (int, bool) {
+	s := fc.src
+	n := len(s)
+	if i >= n || s[i] != '{' {
+		return 0, false
+	}
+	if fc.defsRaw == nil {
+		fc.defsRaw = make(map[string]rawSpan, 32)
+	}
+	i = skipWS(s, i+1)
+	if i < n && s[i] == '}' {
+		return i + 1, true
+	}
+	for {
+		name, next, ok := parseString(s, i)
+		if !ok {
+			return 0, false
+		}
+		i = skipWS(s, next)
+		if i >= n || s[i] != ':' {
+			return 0, false
+		}
+		vs := skipWS(s, i+1)
+		if vs >= n {
+			return 0, false
+		}
+		vk := s[vs]
+		ve, ok := skipValue(s, vs, 0)
+		if !ok {
+			return 0, false
+		}
+		fc.defsRaw[name] = rawSpan{start: vs, end: ve, kind: vk}
+		i = skipWS(s, ve)
+		if i >= n {
+			return 0, false
+		}
+		if s[i] == ',' {
+			i = skipWS(s, i+1)
+			continue
+		}
+		if s[i] == '}' {
+			return i + 1, true
+		}
+		return 0, false
+	}
+}
+
+func (fc *fastCompiler) compileDefCached(name string, depth int) (*jsonschema.Schema, bool) {
 	if compiled, exists := fc.defsCompiled[name]; exists {
 		return compiled, true
 	}
@@ -290,28 +688,36 @@ func (fc *fastCompiler) compileDef(name string, depth int) (*jsonschema.Schema, 
 		return nil, false
 	}
 	if span.kind == 't' {
-		fc.defsCompiled[name] = singletonTrue
-		return singletonTrue, true
+		mark := len(fc.pathBuf)
+		fc.pathBuf = append(fc.pathBuf, "/$defs/"...)
+		fc.pathBuf = appendEscapedPointerToken(fc.pathBuf, name)
+		slot := fc.allocSchema()
+		slot.Bool = &boolTrue
+		fc.pathBuf = fc.pathBuf[:mark]
+		fc.defsCompiled[name] = slot
+		return slot, true
 	}
 	if span.kind == 'f' {
-		fc.defsCompiled[name] = singletonFalse
-		return singletonFalse, true
+		mark := len(fc.pathBuf)
+		fc.pathBuf = append(fc.pathBuf, "/$defs/"...)
+		fc.pathBuf = appendEscapedPointerToken(fc.pathBuf, name)
+		slot := fc.allocSchema()
+		slot.Bool = &boolFalse
+		fc.pathBuf = fc.pathBuf[:mark]
+		fc.defsCompiled[name] = slot
+		return slot, true
 	}
 	if span.kind != '{' {
 		return nil, false
 	}
 
-	// Check cross-document cache for $defs before allocating a slot.
-	// If the definition contains $refs, resolve any acyclic #/$defs/ dependencies
-	// first and include their compiled target pointers in the cache key so
-	// identical definitions across separate version schemas share one pointer.
-	rawSlice := fc.raw[span.start:span.end]
-	hasRef := bytes.Contains(rawSlice, []byte(`"$ref"`))
+	rawSlice := fc.src[span.start:span.end]
+	hasRef := strings.Index(rawSlice, `"$ref"`) >= 0
 	cacheKey := ""
 	canCache := fc.cache != nil
 	if canCache {
 		if !hasRef {
-			cacheKey = string(rawSlice)
+			cacheKey = rawSlice
 		} else if key, ok := fc.defCacheKeyWithRefs(name, rawSlice, depth); ok {
 			cacheKey = key
 		} else {
@@ -328,38 +734,78 @@ func (fc *fastCompiler) compileDef(name string, depth int) (*jsonschema.Schema, 
 		}
 	}
 
-	// Pre-allocate slot before recursing so cyclic $defs resolve to the same pointer.
-	slot := fc.allocSchema()
-	slot.Location = fc.url + "#/$defs/" + escapePointerToken(name)
+	// On cache miss, compile from an isolated clone of this definition's JSON
+	// so cached schemas never pin the parent document's byte buffer.
+	defSrc := strings.Clone(rawSlice)
+	sub := &fastCompiler{
+		url:          fc.url,
+		src:          defSrc,
+		cache:        fc.cache,
+		dedup:        fc.dedup,
+		defsRaw:      fc.defsRaw,
+		defsCompiled: fc.defsCompiled,
+		defsInProg:   fc.defsInProg,
+		localEnums:   fc.localEnums,
+		localRegexps: fc.localRegexps,
+		rootSchema:   fc.rootSchema,
+	}
+	if sub.dedup {
+		sub.dedupPrefix = make(map[string]dedupBucket, 8)
+		sub.dedupTypes = make(map[string]*jsonschema.Schema, 7)
+	}
+	sub.nextSlabSize = 16
+	sub.pathBuf = make([]byte, 0, len(fc.url)+len(name)+64)
+	sub.pathBuf = append(sub.pathBuf, fc.url...)
+	sub.pathBuf = append(sub.pathBuf, "#/$defs/"...)
+	sub.pathBuf = appendEscapedPointerToken(sub.pathBuf, name)
+	sub.locBuf = make([]byte, 0, 512)
+	sub.locFixups = make([]locFixup, 0, 16)
+
+	slot := sub.allocSchema()
 	fc.defsCompiled[name] = slot
 	fc.defsInProg[name] = true
-	ok := fc.compileObjectInto(slot, span.start, span.end, false, depth+1)
+	next, ok := sub.compileObjectAt(slot, 0, false, depth+1)
 	delete(fc.defsInProg, name)
-	if !ok {
+	if !ok || next != len(defSrc) {
 		return nil, false
 	}
+	// Defer any unresolved refs (e.g. mutual cycles between uncached $defs)
+	// to the root resolution pass after all $defs have been compiled.
+	if len(sub.pendingRefs) > 0 {
+		if canCache {
+			return nil, false
+		}
+		fc.pendingRefs = append(fc.pendingRefs, sub.pendingRefs...)
+	}
+	sub.flushLocations()
+	fc.localEnums = sub.localEnums
+	fc.localRegexps = sub.localRegexps
+
 	if canCache {
+		storedKey := cacheKey
+		if !hasRef {
+			storedKey = defSrc
+		}
 		fc.cache.mu.Lock()
-		if existing, exists := fc.cache.subtrees[cacheKey]; exists {
+		if existing, exists := fc.cache.subtrees[storedKey]; exists {
 			fc.cache.mu.Unlock()
 			fc.defsCompiled[name] = existing
 			return existing, true
 		}
-		fc.cache.subtrees[cacheKey] = slot
+		fc.cache.subtrees[storedKey] = slot
 		fc.cache.mu.Unlock()
 	}
 	return slot, true
 }
 
-func (fc *fastCompiler) defCacheKeyWithRefs(self string, rawSlice []byte, depth int) (string, bool) {
+func (fc *fastCompiler) defCacheKeyWithRefs(self string, rawSlice string, depth int) (string, bool) {
 	if depth > 100 {
 		return "", false
 	}
-	// Find all "$ref" occurrences in rawSlice and resolve each #/$defs/<dep> target.
+	const needle = `"$ref"`
 	var deps []string
-	needle := []byte(`"$ref"`)
 	for off := 0; ; {
-		idx := bytes.Index(rawSlice[off:], needle)
+		idx := strings.Index(rawSlice[off:], needle)
 		if idx < 0 {
 			break
 		}
@@ -369,42 +815,31 @@ func (fc *fastCompiler) defCacheKeyWithRefs(self string, rawSlice []byte, depth 
 			continue
 		}
 		p = skipWS(rawSlice, p+1)
-		ve, esc, ok := scanString(rawSlice, p)
+		refStr, next, ok := parseString(rawSlice, p)
 		if !ok {
 			return "", false
 		}
-		refStr, ok := decodeJSONString(rawSlice, p, ve, esc)
-		if !ok {
+		depName, ok := decodeDefRef(refStr)
+		if !ok || depName == self || fc.defsInProg[depName] {
 			return "", false
-		}
-		depName, ok := strings.CutPrefix(refStr, "#/$defs/")
-		if !ok || depName == "" || depName == self || fc.defsInProg[depName] || strings.IndexByte(depName, '/') >= 0 || strings.IndexByte(depName, '%') >= 0 {
-			return "", false
-		}
-		if strings.IndexByte(depName, '~') >= 0 {
-			depName, ok = unescapePointerToken(depName)
-			if !ok || depName == self || fc.defsInProg[depName] {
-				return "", false
-			}
 		}
 		deps = append(deps, depName)
-		off = ve
+		off = next
 	}
 	if len(deps) == 0 {
-		return string(rawSlice), true
+		return strings.Clone(rawSlice), true
 	}
-	// Guard against indirect cycles back to self while resolving dependencies.
 	fc.defsInProg[self] = true
 	var sb strings.Builder
 	sb.Grow(len(rawSlice) + len(deps)*20 + 1)
-	sb.Write(rawSlice)
+	sb.WriteString(rawSlice)
 	sb.WriteByte(0)
 	for _, dep := range deps {
 		if fc.defsInProg[dep] {
 			delete(fc.defsInProg, self)
 			return "", false
 		}
-		target, ok := fc.resolveRef("#/$defs/"+escapePointerToken(dep), depth+1)
+		target, ok := fc.compileDefCached(dep, depth+1)
 		if !ok {
 			delete(fc.defsInProg, self)
 			return "", false
@@ -416,770 +851,1054 @@ func (fc *fastCompiler) defCacheKeyWithRefs(self string, rawSlice []byte, depth 
 	return sb.String(), true
 }
 
-func (fc *fastCompiler) compileSubschema(start, end int, kind byte, depth int) (*jsonschema.Schema, bool) {
-	if depth > 200 {
-		return nil, false
+// matchTypeOnlyAt checks whether s[i:] starts with a simple {"type":"<t>"}
+// object (with optional whitespace) and returns the type name and end offset.
+func matchTypeOnlyAt(s string, i int) (string, int, bool) {
+	n := len(s)
+	j := skipWS(s, i+1)
+	if j+7 >= n || s[j] != '"' || s[j+1:j+6] != `type"` {
+		return "", 0, false
 	}
-	if kind == 't' {
-		return singletonTrue, true
+	j = skipWS(s, j+6)
+	if j >= n || s[j] != ':' {
+		return "", 0, false
 	}
-	if kind == 'f' {
-		return singletonFalse, true
+	j = skipWS(s, j+1)
+	if j >= n || s[j] != '"' {
+		return "", 0, false
 	}
-	if kind != '{' {
-		return nil, false
+	tStart := j + 1
+	k := tStart
+	for k < n && k-tStart <= 8 && s[k] != '"' && s[k] != '\\' && s[k] >= 0x20 {
+		k++
 	}
-	rawSlice := fc.raw[start:end]
-	if len(rawSlice) == 2 {
-		return singletonEmpty, true
+	if k >= n || s[k] != '"' {
+		return "", 0, false
 	}
-
-	// Fast singleton check for simple {"type":"<t>"} leaf schemas.
-	if s := matchTypeOnlySingleton(rawSlice); s != nil {
-		return s, true
+	tname := s[tStart:k]
+	if _, valid := singleTypePtrs[tname]; !valid {
+		return "", 0, false
 	}
-
-	key := string(rawSlice)
-	if cached, hit := fc.localSubtrees[key]; hit {
-		return cached, true
+	j = skipWS(s, k+1)
+	if j >= n || s[j] != '}' {
+		return "", 0, false
 	}
-	hasRef := bytes.Contains(rawSlice, []byte(`"$ref"`))
-	if !hasRef && fc.cache != nil {
-		fc.cache.mu.RLock()
-		cached, hit := fc.cache.subtrees[key]
-		fc.cache.mu.RUnlock()
-		if hit {
-			fc.localSubtrees[key] = cached
-			return cached, true
-		}
-	}
-
-	// Fast path for pure {"$ref":"#/$defs/Name"} wrappers: compile into a small
-	// wrapper Schema (preserving Ref pointer identically to jsonschema/v6).
-	s := fc.allocSchema()
-	if !fc.compileObjectInto(s, start, end, false, depth+1) {
-		return nil, false
-	}
-	fc.localSubtrees[key] = s
-	if !hasRef && fc.cache != nil {
-		fc.cache.mu.Lock()
-		if existing, exists := fc.cache.subtrees[key]; exists {
-			fc.cache.mu.Unlock()
-			fc.localSubtrees[key] = existing
-			return existing, true
-		}
-		fc.cache.subtrees[key] = s
-		fc.cache.mu.Unlock()
-	}
-	return s, true
+	return tname, j + 1, true
 }
 
-func matchTypeOnlySingleton(b []byte) *jsonschema.Schema {
-	// Match {"type":"string"} etc. with optional whitespace.
-	if len(b) > 32 || bytes.IndexByte(b, ',') >= 0 {
-		return nil
-	}
-	var found *jsonschema.Schema
-	count := 0
-	ok := forEachObjectField(b, 0, len(b), func(ks, ke int, kEsc bool, vs, ve int, vk byte) bool {
-		count++
-		if count > 1 || kEsc || vk != '"' || string(b[ks+1:ke-1]) != "type" {
-			return false
-		}
-		if _, vEsc, ok := scanString(b, vs); !ok || vEsc {
-			return false
-		}
-		found = singletonTypes[string(b[vs+1:ve-1])]
-		return found != nil
-	})
-	if ok && count == 1 {
-		return found
-	}
-	return nil
-}
-
-func (fc *fastCompiler) compileObjectInto(s *jsonschema.Schema, start, end int, isRoot bool, depth int) bool {
+func (fc *fastCompiler) compileSubschemaAt(i int, depth int) (*jsonschema.Schema, int, bool) {
 	if depth > 200 {
-		return false
+		return nil, 0, false
 	}
-	raw := fc.raw
-	var (
-		hasIf        bool
-		ifSpan       byteSpan
-		hasThen      bool
-		thenSpan     byteSpan
-		hasElse      bool
-		elseSpan     byteSpan
-		hasContains  bool
-		minContains  *int
-		maxContains  *int
-		seenFields   bool
-	)
-
-	ok := forEachObjectField(raw, start, end, func(ks, ke int, kEsc bool, vs, ve int, vk byte) bool {
-		seenFields = true
-		key, ok := decodeJSONString(raw, ks, ke, kEsc)
+	s := fc.src
+	n := len(s)
+	i = skipWS(s, i)
+	if i >= n {
+		return nil, 0, false
+	}
+	switch s[i] {
+	case 't':
+		if i+4 > n || s[i:i+4] != "true" {
+			return nil, 0, false
+		}
+		if fc.dedup && fc.dedupTrue != nil {
+			return fc.dedupTrue, i + 4, true
+		}
+		sch := fc.allocSchema()
+		sch.Bool = &boolTrue
+		if fc.dedup {
+			fc.dedupTrue = sch
+		}
+		return sch, i + 4, true
+	case 'f':
+		if i+5 > n || s[i:i+5] != "false" {
+			return nil, 0, false
+		}
+		if fc.dedup && fc.dedupFalse != nil {
+			return fc.dedupFalse, i + 5, true
+		}
+		sch := fc.allocSchema()
+		sch.Bool = &boolFalse
+		if fc.dedup {
+			fc.dedupFalse = sch
+		}
+		return sch, i + 5, true
+	case '{':
+		if fc.dedup {
+			// Fast path 1: empty {} object.
+			if j := skipWS(s, i+1); j < n && s[j] == '}' {
+				if fc.dedupEmpty != nil {
+					return fc.dedupEmpty, j + 1, true
+				}
+				sch := fc.allocSchema()
+				fc.dedupEmpty = sch
+				return sch, j + 1, true
+			}
+			// Fast path 2: simple {"type":"<t>"} leaf schema (0 pre-scan).
+			if tname, end, ok := matchTypeOnlyAt(s, i); ok {
+				if existing := fc.dedupTypes[tname]; existing != nil {
+					return existing, end, true
+				}
+				sch := fc.allocSchema()
+				sch.Types = singleTypePtrs[tname]
+				fc.dedupTypes[tname] = sch
+				return sch, end, true
+			}
+			// Fast path 3: 40-byte prefix index lookup. Unique subtrees skip
+			// pre-scanning completely; prefix hits check exact byte equality
+			// directly against already-validated candidate spans (no skipValue!).
+			pfxEnd := i + dedupPrefixLen
+			if pfxEnd > n {
+				pfxEnd = n
+			}
+			pfx := s[i:pfxEnd]
+			if bucket, hit := fc.dedupPrefix[pfx]; hit {
+				candLen := bucket.first.end - bucket.first.start
+				if i+candLen <= n && s[i:i+candLen] == s[bucket.first.start:bucket.first.end] {
+					return bucket.first.schema, i + candLen, true
+				}
+				for _, cand := range bucket.extra {
+					cl := cand.end - cand.start
+					if i+cl <= n && s[i:i+cl] == s[cand.start:cand.end] {
+						return cand.schema, i + cl, true
+					}
+				}
+				// Prefix collision with distinct body: compile normally and register.
+				sch := fc.allocSchema()
+				next, ok := fc.compileObjectAt(sch, i, false, depth+1)
+				if !ok {
+					return nil, 0, false
+				}
+				bucket.extra = append(bucket.extra, dedupEntry{start: i, end: next, schema: sch})
+				fc.dedupPrefix[pfx] = bucket
+				return sch, next, true
+			}
+			sch := fc.allocSchema()
+			next, ok := fc.compileObjectAt(sch, i, false, depth+1)
+			if !ok {
+				return nil, 0, false
+			}
+			if next-i >= 16 {
+				fc.dedupPrefix[pfx] = dedupBucket{first: dedupEntry{start: i, end: next, schema: sch}}
+			}
+			return sch, next, true
+		}
+		sch := fc.allocSchema()
+		next, ok := fc.compileObjectAt(sch, i, false, depth+1)
 		if !ok {
-			return false
+			return nil, 0, false
 		}
+		return sch, next, true
+	default:
+		return nil, 0, false
+	}
+}
+
+func (fc *fastCompiler) compileObjectAt(sch *jsonschema.Schema, i int, isRoot bool, depth int) (int, bool) {
+	if depth > 200 {
+		return 0, false
+	}
+	src := fc.src
+	n := len(src)
+	i = skipWS(src, i+1)
+	if i < n && src[i] == '}' {
+		return i + 1, true
+	}
+
+	var (
+		thenSub     *jsonschema.Schema
+		elseSub     *jsonschema.Schema
+		minContains *int
+		maxContains *int
+	)
+	baseMark := len(fc.pathBuf)
+
+	for {
+		key, next, ok := parseString(src, i)
+		if !ok {
+			return 0, false
+		}
+		i = skipWS(src, next)
+		if i >= n || src[i] != ':' {
+			return 0, false
+		}
+		i = skipWS(src, i+1)
+		if i >= n {
+			return 0, false
+		}
+
 		switch key {
 		case "$schema":
-			return isRoot
+			if !isRoot {
+				return 0, false
+			}
+			val, next, ok := parseString(src, i)
+			if !ok || !isDraft2020URL(val) {
+				return 0, false
+			}
+			i = next
+
 		case "$id":
-			if !isRoot || vk != '"' {
-				return false
+			if !isRoot {
+				return 0, false
 			}
-			_, esc, ok := scanString(raw, vs)
-			if !ok {
-				return false
+			id, next, ok := parseString(src, i)
+			if !ok || !isValidFastID(id) {
+				return 0, false
 			}
-			id, ok := decodeJSONString(raw, vs, ve, esc)
-			if !ok {
-				return false
-			}
-			s.ID = id
-			return true
+			sch.ID = id
+			i = next
+
 		case "$defs":
-			return isRoot
+			if !isRoot || fc.rootSeenDefs {
+				return 0, false
+			}
+			fc.rootSeenDefs = true
+			if fc.cache != nil {
+				i, ok = fc.indexDefsForCache(i)
+			} else {
+				i, ok = fc.parseDefsDirect(i, depth)
+			}
+			if !ok {
+				return 0, false
+			}
+
 		case "$dynamicRef", "$dynamicAnchor", "$recursiveRef", "$recursiveAnchor", "$anchor", "$vocabulary",
 			"unevaluatedProperties", "unevaluatedItems", "definitions", "dependencies", "additionalItems",
 			"contentEncoding", "contentMediaType", "contentSchema":
-			return false
+			return 0, false
 
 		case "$ref":
-			if vk != '"' {
-				return false
+			refStr, next, ok := parseString(src, i)
+			if !ok || !fc.bindRef(sch, refStr) {
+				return 0, false
 			}
-			_, esc, ok := scanString(raw, vs)
-			if !ok {
-				return false
-			}
-			refStr, ok := decodeJSONString(raw, vs, ve, esc)
-			if !ok {
-				return false
-			}
-			target, ok := fc.resolveRef(refStr, depth)
-			if !ok {
-				return false
-			}
-			s.Ref = target
-			return true
+			i = next
 
 		case "type":
-			t := new(jsonschema.Types)
-			if vk == '"' {
-				_, esc, ok := scanString(raw, vs)
+			if src[i] == '"' {
+				tname, next, ok := parseString(src, i)
 				if !ok {
-					return false
+					return 0, false
 				}
-				name, ok := decodeJSONString(raw, vs, ve, esc)
-				if !ok {
-					return false
+				tp, valid := singleTypePtrs[tname]
+				if !valid {
+					return 0, false
 				}
-				t.Add(name)
-				if t.IsEmpty() {
-					return false
+				sch.Types = tp
+				i = next
+			} else if src[i] == '[' {
+				i = skipWS(src, i+1)
+				if i >= n || src[i] == ']' {
+					return 0, false
 				}
-				s.Types = t
-				return true
-			}
-			if vk == '[' {
-				ok := forEachArrayElem(raw, vs, ve, func(_ int, es, ee int, ek byte) bool {
-					if ek != '"' {
-						return false
-					}
-					_, esc, ok := scanString(raw, es)
+				t := new(jsonschema.Types)
+				for {
+					tname, next, ok := parseString(src, i)
 					if !ok {
-						return false
+						return 0, false
 					}
-					name, ok := decodeJSONString(raw, es, ee, esc)
-					if !ok {
-						return false
-					}
-					if _, valid := singletonTypes[name]; !valid {
-						return false
+					if _, valid := singleTypePtrs[tname]; !valid {
+						return 0, false
 					}
 					before := *t
-					t.Add(name)
-					return *t != before
-				})
-				if !ok || t.IsEmpty() {
-					return false
+					t.Add(tname)
+					if *t == before {
+						return 0, false
+					}
+					i = skipWS(src, next)
+					if i >= n {
+						return 0, false
+					}
+					if src[i] == ',' {
+						i = skipWS(src, i+1)
+						continue
+					}
+					if src[i] == ']' {
+						i++
+						break
+					}
+					return 0, false
 				}
-				s.Types = t
-				return true
+				if t.IsEmpty() {
+					return 0, false
+				}
+				sch.Types = t
+			} else {
+				return 0, false
 			}
-			return false
 
 		case "const":
-			v, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw[vs:ve]))
-			if err != nil {
-				return false
+			v, next, ok := parseJSONValue(src, i, 0)
+			if !ok {
+				return 0, false
 			}
-			s.Const = &v
-			return true
+			sch.Const = boxAny(v)
+			i = next
 
 		case "enum":
-			if vk != '[' {
-				return false
+			if src[i] != '[' {
+				return 0, false
 			}
-			e, ok := fc.compileEnum(raw[vs:ve])
+			end, ok := skipValue(src, i, 0)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.Enum = e
-			return true
+			e, ok := fc.compileEnum(src[i:end])
+			if !ok {
+				return 0, false
+			}
+			sch.Enum = e
+			i = end
 
 		case "allOf":
-			arr, ok := fc.compileSchemaArray(vs, ve, vk, depth)
+			arr, next, ok := fc.compileSchemaArrayAt(i, "/allOf/", depth)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.AllOf = arr
-			return true
+			sch.AllOf = arr
+			i = next
+
 		case "anyOf":
-			arr, ok := fc.compileSchemaArray(vs, ve, vk, depth)
+			arr, next, ok := fc.compileSchemaArrayAt(i, "/anyOf/", depth)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.AnyOf = arr
-			return true
+			sch.AnyOf = arr
+			i = next
+
 		case "oneOf":
-			arr, ok := fc.compileSchemaArray(vs, ve, vk, depth)
+			arr, next, ok := fc.compileSchemaArrayAt(i, "/oneOf/", depth)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.OneOf = arr
-			return true
+			sch.OneOf = arr
+			i = next
+
 		case "not":
-			sub, ok := fc.compileSubschema(vs, ve, vk, depth)
+			fc.pathBuf = append(fc.pathBuf, "/not"...)
+			sub, next, ok := fc.compileSubschemaAt(i, depth)
+			fc.pathBuf = fc.pathBuf[:baseMark]
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.Not = sub
-			return true
+			sch.Not = sub
+			i = next
+
 		case "if":
-			hasIf, ifSpan = true, byteSpan{vs, ve, vk}
-			return true
+			fc.pathBuf = append(fc.pathBuf, "/if"...)
+			sub, next, ok := fc.compileSubschemaAt(i, depth)
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			if !ok {
+				return 0, false
+			}
+			sch.If = sub
+			i = next
+
 		case "then":
-			hasThen, thenSpan = true, byteSpan{vs, ve, vk}
-			return true
+			fc.pathBuf = append(fc.pathBuf, "/then"...)
+			sub, next, ok := fc.compileSubschemaAt(i, depth)
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			if !ok {
+				return 0, false
+			}
+			thenSub = sub
+			i = next
+
 		case "else":
-			hasElse, elseSpan = true, byteSpan{vs, ve, vk}
-			return true
+			fc.pathBuf = append(fc.pathBuf, "/else"...)
+			sub, next, ok := fc.compileSubschemaAt(i, depth)
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			if !ok {
+				return 0, false
+			}
+			elseSub = sub
+			i = next
 
 		case "properties":
-			if vk != '{' {
-				return false
+			if src[i] != '{' {
+				return 0, false
 			}
-			props := make(map[string]*jsonschema.Schema, 8)
-			ok := forEachObjectField(raw, vs, ve, func(pks, pke int, pkEsc bool, pvs, pve int, pvk byte) bool {
-				pname, ok := decodeJSONString(raw, pks, pke, pkEsc)
-				if !ok {
-					return false
+			i = skipWS(src, i+1)
+			if i < n && src[i] == '}' {
+				sch.Properties = make(map[string]*jsonschema.Schema)
+				i++
+			} else {
+				props := make(map[string]*jsonschema.Schema)
+				fc.pathBuf = append(fc.pathBuf, "/properties/"...)
+				pMark := len(fc.pathBuf)
+				for {
+					pname, next, ok := parseString(src, i)
+					if !ok {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					i = skipWS(src, next)
+					if i >= n || src[i] != ':' {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					fc.pathBuf = appendEscapedPointerToken(fc.pathBuf[:pMark], pname)
+					sub, next, ok := fc.compileSubschemaAt(i+1, depth)
+					if !ok {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					props[pname] = sub
+					i = skipWS(src, next)
+					if i >= n {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					if src[i] == ',' {
+						i = skipWS(src, i+1)
+						continue
+					}
+					if src[i] == '}' {
+						i++
+						break
+					}
+					fc.pathBuf = fc.pathBuf[:baseMark]
+					return 0, false
 				}
-				sub, ok := fc.compileSubschema(pvs, pve, pvk, depth)
-				if !ok {
-					return false
-				}
-				props[pname] = sub
-				return true
-			})
-			if !ok {
-				return false
+				fc.pathBuf = fc.pathBuf[:baseMark]
+				sch.Properties = props
 			}
-			s.Properties = props
-			return true
 
 		case "patternProperties":
-			if vk != '{' {
-				return false
+			if src[i] != '{' {
+				return 0, false
 			}
-			pats := make(map[jsonschema.Regexp]*jsonschema.Schema, 4)
-			ok := forEachObjectField(raw, vs, ve, func(pks, pke int, pkEsc bool, pvs, pve int, pvk byte) bool {
-				pat, ok := decodeJSONString(raw, pks, pke, pkEsc)
-				if !ok {
-					return false
+			i = skipWS(src, i+1)
+			if i < n && src[i] == '}' {
+				sch.PatternProperties = make(map[jsonschema.Regexp]*jsonschema.Schema)
+				i++
+			} else {
+				pats := make(map[jsonschema.Regexp]*jsonschema.Schema)
+				fc.pathBuf = append(fc.pathBuf, "/patternProperties/"...)
+				pMark := len(fc.pathBuf)
+				for {
+					pat, next, ok := parseString(src, i)
+					if !ok {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					re, ok := fc.compileRegexp(pat)
+					if !ok {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					i = skipWS(src, next)
+					if i >= n || src[i] != ':' {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					fc.pathBuf = appendEscapedPointerToken(fc.pathBuf[:pMark], pat)
+					sub, next, ok := fc.compileSubschemaAt(i+1, depth)
+					if !ok {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					pats[re] = sub
+					i = skipWS(src, next)
+					if i >= n {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					if src[i] == ',' {
+						i = skipWS(src, i+1)
+						continue
+					}
+					if src[i] == '}' {
+						i++
+						break
+					}
+					fc.pathBuf = fc.pathBuf[:baseMark]
+					return 0, false
 				}
-				re, ok := fc.compileRegexp(pat)
-				if !ok {
-					return false
-				}
-				sub, ok := fc.compileSubschema(pvs, pve, pvk, depth)
-				if !ok {
-					return false
-				}
-				pats[re] = sub
-				return true
-			})
-			if !ok {
-				return false
+				fc.pathBuf = fc.pathBuf[:baseMark]
+				sch.PatternProperties = pats
 			}
-			s.PatternProperties = pats
-			return true
 
 		case "additionalProperties":
-			if vk == 't' {
-				s.AdditionalProperties = true
-				return true
-			}
-			if vk == 'f' {
-				s.AdditionalProperties = false
-				return true
-			}
-			if vk == '{' {
-				sub, ok := fc.compileSubschema(vs, ve, vk, depth)
-				if !ok {
-					return false
+			switch src[i] {
+			case 't':
+				if i+4 > n || src[i:i+4] != "true" {
+					return 0, false
 				}
-				s.AdditionalProperties = sub
-				return true
+				sch.AdditionalProperties = true
+				i += 4
+			case 'f':
+				if i+5 > n || src[i:i+5] != "false" {
+					return 0, false
+				}
+				sch.AdditionalProperties = false
+				i += 5
+			case '{':
+				fc.pathBuf = append(fc.pathBuf, "/additionalProperties"...)
+				sub, next, ok := fc.compileSubschemaAt(i, depth)
+				fc.pathBuf = fc.pathBuf[:baseMark]
+				if !ok {
+					return 0, false
+				}
+				sch.AdditionalProperties = sub
+				i = next
+			default:
+				return 0, false
 			}
-			return false
 
 		case "required":
-			arr, ok := fc.decodeStringArray(vs, ve, vk)
+			arr, next, ok := fc.decodeStringArrayAt(i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.Required = arr
-			return true
+			sch.Required = arr
+			i = next
 
 		case "minProperties":
-			n, ok := parseNonNegInt(raw[vs:ve], vk)
+			val, next, ok := fc.parseNonNegIntAt(i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.MinProperties = &n
-			return true
+			sch.MinProperties = val
+			i = next
+
 		case "maxProperties":
-			n, ok := parseNonNegInt(raw[vs:ve], vk)
+			val, next, ok := fc.parseNonNegIntAt(i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.MaxProperties = &n
-			return true
+			sch.MaxProperties = val
+			i = next
 
 		case "propertyNames":
-			sub, ok := fc.compileSubschema(vs, ve, vk, depth)
+			fc.pathBuf = append(fc.pathBuf, "/propertyNames"...)
+			sub, next, ok := fc.compileSubschemaAt(i, depth)
+			fc.pathBuf = fc.pathBuf[:baseMark]
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.PropertyNames = sub
-			return true
+			sch.PropertyNames = sub
+			i = next
 
 		case "dependentRequired":
-			if vk != '{' {
-				return false
+			if src[i] != '{' {
+				return 0, false
 			}
-			dep := make(map[string][]string, 4)
-			ok := forEachObjectField(raw, vs, ve, func(dks, dke int, dkEsc bool, dvs, dve int, dvk byte) bool {
-				pname, ok := decodeJSONString(raw, dks, dke, dkEsc)
-				if !ok {
-					return false
+			i = skipWS(src, i+1)
+			dep := make(map[string][]string)
+			if i < n && src[i] == '}' {
+				i++
+			} else {
+				for {
+					pname, next, ok := parseString(src, i)
+					if !ok {
+						return 0, false
+					}
+					i = skipWS(src, next)
+					if i >= n || src[i] != ':' {
+						return 0, false
+					}
+					reqs, next, ok := fc.decodeStringArrayAt(skipWS(src, i+1))
+					if !ok {
+						return 0, false
+					}
+					dep[pname] = reqs
+					i = skipWS(src, next)
+					if i >= n {
+						return 0, false
+					}
+					if src[i] == ',' {
+						i = skipWS(src, i+1)
+						continue
+					}
+					if src[i] == '}' {
+						i++
+						break
+					}
+					return 0, false
 				}
-				reqs, ok := fc.decodeStringArray(dvs, dve, dvk)
-				if !ok {
-					return false
-				}
-				dep[pname] = reqs
-				return true
-			})
-			if !ok {
-				return false
 			}
-			s.DependentRequired = dep
-			return true
+			sch.DependentRequired = dep
 
 		case "dependentSchemas":
-			if vk != '{' {
-				return false
+			if src[i] != '{' {
+				return 0, false
 			}
-			dep := make(map[string]*jsonschema.Schema, 4)
-			ok := forEachObjectField(raw, vs, ve, func(dks, dke int, dkEsc bool, dvs, dve int, dvk byte) bool {
-				pname, ok := decodeJSONString(raw, dks, dke, dkEsc)
-				if !ok {
-					return false
+			i = skipWS(src, i+1)
+			dep := make(map[string]*jsonschema.Schema)
+			if i < n && src[i] == '}' {
+				i++
+			} else {
+				fc.pathBuf = append(fc.pathBuf, "/dependentSchemas/"...)
+				dMark := len(fc.pathBuf)
+				for {
+					pname, next, ok := parseString(src, i)
+					if !ok {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					i = skipWS(src, next)
+					if i >= n || src[i] != ':' {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					fc.pathBuf = appendEscapedPointerToken(fc.pathBuf[:dMark], pname)
+					sub, next, ok := fc.compileSubschemaAt(i+1, depth)
+					if !ok {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					dep[pname] = sub
+					i = skipWS(src, next)
+					if i >= n {
+						fc.pathBuf = fc.pathBuf[:baseMark]
+						return 0, false
+					}
+					if src[i] == ',' {
+						i = skipWS(src, i+1)
+						continue
+					}
+					if src[i] == '}' {
+						i++
+						break
+					}
+					fc.pathBuf = fc.pathBuf[:baseMark]
+					return 0, false
 				}
-				sub, ok := fc.compileSubschema(dvs, dve, dvk, depth)
-				if !ok {
-					return false
-				}
-				dep[pname] = sub
-				return true
-			})
-			if !ok {
-				return false
+				fc.pathBuf = fc.pathBuf[:baseMark]
 			}
-			s.DependentSchemas = dep
-			return true
+			sch.DependentSchemas = dep
 
 		case "items":
-			sub, ok := fc.compileSubschema(vs, ve, vk, depth)
+			fc.pathBuf = append(fc.pathBuf, "/items"...)
+			sub, next, ok := fc.compileSubschemaAt(i, depth)
+			fc.pathBuf = fc.pathBuf[:baseMark]
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.Items2020 = sub
-			return true
+			sch.Items2020 = sub
+			i = next
 
 		case "prefixItems":
-			arr, ok := fc.compileSchemaArray(vs, ve, vk, depth)
+			arr, next, ok := fc.compileSchemaArrayAt(i, "/prefixItems/", depth)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.PrefixItems = arr
-			return true
+			sch.PrefixItems = arr
+			i = next
 
 		case "minItems":
-			n, ok := parseNonNegInt(raw[vs:ve], vk)
+			val, next, ok := fc.parseNonNegIntAt(i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.MinItems = &n
-			return true
+			sch.MinItems = val
+			i = next
+
 		case "maxItems":
-			n, ok := parseNonNegInt(raw[vs:ve], vk)
+			val, next, ok := fc.parseNonNegIntAt(i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.MaxItems = &n
-			return true
+			sch.MaxItems = val
+			i = next
+
 		case "uniqueItems":
-			if vk == 't' {
-				s.UniqueItems = true
-				return true
+			b, next, ok := parseBoolAt(src, i)
+			if !ok {
+				return 0, false
 			}
-			if vk == 'f' {
-				s.UniqueItems = false
-				return true
-			}
-			return false
+			sch.UniqueItems = b
+			i = next
+
 		case "contains":
-			sub, ok := fc.compileSubschema(vs, ve, vk, depth)
+			fc.pathBuf = append(fc.pathBuf, "/contains"...)
+			sub, next, ok := fc.compileSubschemaAt(i, depth)
+			fc.pathBuf = fc.pathBuf[:baseMark]
 			if !ok {
-				return false
+				return 0, false
 			}
-			hasContains = true
-			s.Contains = sub
-			return true
+			sch.Contains = sub
+			i = next
+
 		case "minContains":
-			n, ok := parseNonNegInt(raw[vs:ve], vk)
+			val, next, ok := fc.parseNonNegIntAt(i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			minContains = &n
-			return true
+			minContains = val
+			i = next
+
 		case "maxContains":
-			n, ok := parseNonNegInt(raw[vs:ve], vk)
+			val, next, ok := fc.parseNonNegIntAt(i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			maxContains = &n
-			return true
+			maxContains = val
+			i = next
 
 		case "minLength":
-			n, ok := parseNonNegInt(raw[vs:ve], vk)
+			val, next, ok := fc.parseNonNegIntAt(i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.MinLength = &n
-			return true
+			sch.MinLength = val
+			i = next
+
 		case "maxLength":
-			n, ok := parseNonNegInt(raw[vs:ve], vk)
+			val, next, ok := fc.parseNonNegIntAt(i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.MaxLength = &n
-			return true
+			sch.MaxLength = val
+			i = next
+
 		case "pattern":
-			if vk != '"' {
-				return false
-			}
-			_, esc, ok := scanString(raw, vs)
+			pat, next, ok := parseString(src, i)
 			if !ok {
-				return false
-			}
-			pat, ok := decodeJSONString(raw, vs, ve, esc)
-			if !ok {
-				return false
+				return 0, false
 			}
 			re, ok := fc.compileRegexp(pat)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.Pattern = re
-			return true
+			sch.Pattern = re
+			i = next
 
 		case "minimum":
-			r, ok := parseRat(raw[vs:ve], vk)
+			r, next, ok := parseRatAt(src, i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.Minimum = r
-			return true
+			sch.Minimum = r
+			i = next
+
 		case "maximum":
-			r, ok := parseRat(raw[vs:ve], vk)
+			r, next, ok := parseRatAt(src, i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.Maximum = r
-			return true
+			sch.Maximum = r
+			i = next
+
 		case "exclusiveMinimum":
-			r, ok := parseRat(raw[vs:ve], vk)
+			r, next, ok := parseRatAt(src, i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.ExclusiveMinimum = r
-			return true
+			sch.ExclusiveMinimum = r
+			i = next
+
 		case "exclusiveMaximum":
-			r, ok := parseRat(raw[vs:ve], vk)
+			r, next, ok := parseRatAt(src, i)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.ExclusiveMaximum = r
-			return true
+			sch.ExclusiveMaximum = r
+			i = next
+
 		case "multipleOf":
-			r, ok := parseRat(raw[vs:ve], vk)
+			r, next, ok := parseRatAt(src, i)
 			if !ok || r.Sign() <= 0 {
-				return false
+				return 0, false
 			}
-			s.MultipleOf = r
-			return true
+			sch.MultipleOf = r
+			i = next
 
 		case "title":
-			if vk == '"' {
-				_, esc, ok := scanString(raw, vs)
-				if !ok {
-					return false
-				}
-				str, ok := decodeJSONString(raw, vs, ve, esc)
-				if !ok {
-					return false
-				}
-				s.Title = str
-				return true
+			str, next, ok := parseString(src, i)
+			if !ok {
+				return 0, false
 			}
-			return false
+			sch.Title = str
+			i = next
+
 		case "description":
-			if vk == '"' {
-				_, esc, ok := scanString(raw, vs)
-				if !ok {
-					return false
-				}
-				str, ok := decodeJSONString(raw, vs, ve, esc)
-				if !ok {
-					return false
-				}
-				s.Description = str
-				return true
+			str, next, ok := parseString(src, i)
+			if !ok {
+				return 0, false
 			}
-			return false
+			sch.Description = str
+			i = next
+
 		case "default":
-			v, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw[vs:ve]))
-			if err != nil {
-				return false
+			v, next, ok := parseJSONValue(src, i, 0)
+			if !ok {
+				return 0, false
 			}
-			s.Default = &v
-			return true
+			sch.Default = boxAny(v)
+			i = next
+
 		case "$comment":
-			if vk == '"' {
-				_, esc, ok := scanString(raw, vs)
-				if !ok {
-					return false
-				}
-				str, ok := decodeJSONString(raw, vs, ve, esc)
-				if !ok {
-					return false
-				}
-				s.Comment = str
-				return true
+			str, next, ok := parseString(src, i)
+			if !ok {
+				return 0, false
 			}
-			return false
+			sch.Comment = str
+			i = next
+
 		case "readOnly":
-			if vk == 't' {
-				s.ReadOnly = true
-				return true
+			b, next, ok := parseBoolAt(src, i)
+			if !ok {
+				return 0, false
 			}
-			if vk == 'f' {
-				s.ReadOnly = false
-				return true
-			}
-			return false
+			sch.ReadOnly = b
+			i = next
+
 		case "writeOnly":
-			if vk == 't' {
-				s.WriteOnly = true
-				return true
+			b, next, ok := parseBoolAt(src, i)
+			if !ok {
+				return 0, false
 			}
-			if vk == 'f' {
-				s.WriteOnly = false
-				return true
-			}
-			return false
+			sch.WriteOnly = b
+			i = next
+
 		case "deprecated":
-			if vk == 't' {
-				s.Deprecated = true
-				return true
+			b, next, ok := parseBoolAt(src, i)
+			if !ok {
+				return 0, false
 			}
-			if vk == 'f' {
-				s.Deprecated = false
-				return true
-			}
-			return false
+			sch.Deprecated = b
+			i = next
+
 		case "examples":
-			if vk != '[' {
-				return false
+			if src[i] != '[' {
+				return 0, false
 			}
-			v, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw[vs:ve]))
-			if err != nil {
-				return false
+			v, next, ok := parseJSONValue(src, i, 0)
+			if !ok {
+				return 0, false
 			}
 			arr, ok := v.([]any)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.Examples = arr
-			return true
+			sch.Examples = arr
+			i = next
+
 		case "format":
-			// In default Draft 2020-12 (assertFormat=false), format is a non-assertive annotation.
-			return vk == '"'
+			// In default Draft 2020-12 (assertFormat=false), format is an annotation
+			// whose metaschema type is string.
+			next, ok := skipString(src, i)
+			if !ok {
+				return 0, false
+			}
+			i = next
+
 		default:
-			// Unknown extension annotations (e.g. x-*) are ignored in Draft 2020-12.
-			return true
-		}
-	})
-	if !ok {
-		return false
-	}
-	_ = seenFields
-
-	if hasContains {
-		s.MinContains = minContains
-		s.MaxContains = maxContains
-	}
-	if hasIf {
-		sub, ok := fc.compileSubschema(ifSpan.start, ifSpan.end, ifSpan.kind, depth)
-		if !ok {
-			return false
-		}
-		s.If = sub
-		if hasThen && (sub.Bool == nil || *sub.Bool) {
-			tSub, ok := fc.compileSubschema(thenSpan.start, thenSpan.end, thenSpan.kind, depth)
+			// Unknown extension annotations (e.g. x-*) are ignored in Draft 2020-12,
+			// but must still be valid JSON.
+			next, ok := skipValue(src, i, 0)
 			if !ok {
-				return false
+				return 0, false
 			}
-			s.Then = tSub
+			i = next
 		}
-		if hasElse && (sub.Bool == nil || !*sub.Bool) {
-			eSub, ok := fc.compileSubschema(elseSpan.start, elseSpan.end, elseSpan.kind, depth)
-			if !ok {
-				return false
-			}
-			s.Else = eSub
-		}
-	}
-	return true
-}
 
-func (fc *fastCompiler) compileSchemaArray(vs, ve int, vk byte, depth int) ([]*jsonschema.Schema, bool) {
-	if vk != '[' {
-		return nil, false
-	}
-	var out []*jsonschema.Schema
-	ok := forEachArrayElem(fc.raw, vs, ve, func(_ int, es, ee int, ek byte) bool {
-		sub, ok := fc.compileSubschema(es, ee, ek, depth)
-		if !ok {
-			return false
+		i = skipWS(src, i)
+		if i >= n {
+			return 0, false
 		}
-		out = append(out, sub)
-		return true
-	})
-	if !ok || len(out) == 0 {
-		return nil, false
-	}
-	return out, true
-}
-
-func (fc *fastCompiler) decodeStringArray(vs, ve int, vk byte) ([]string, bool) {
-	if vk != '[' {
-		return nil, false
-	}
-	var out []string
-	ok := forEachArrayElem(fc.raw, vs, ve, func(_ int, es, ee int, ek byte) bool {
-		if ek != '"' {
-			return false
+		if src[i] == ',' {
+			i = skipWS(src, i+1)
+			continue
 		}
-		_, esc, ok := scanString(fc.raw, es)
-		if !ok {
-			return false
+		if src[i] == '}' {
+			i++
+			break
 		}
-		str, ok := decodeJSONString(fc.raw, es, ee, esc)
-		if !ok {
-			return false
-		}
-		out = append(out, str)
-		return true
-	})
-	if !ok {
-		return nil, false
-	}
-	return out, true
-}
-
-func parseNonNegInt(b []byte, kind byte) (int, bool) {
-	if kind != '0' {
 		return 0, false
 	}
-	if n, err := strconv.Atoi(string(b)); err == nil && n >= 0 {
-		return n, true
+
+	if sch.Contains != nil {
+		sch.MinContains = minContains
+		sch.MaxContains = maxContains
 	}
-	// Handle integral floats like 2.0.
-	r, ok := new(big.Rat).SetString(string(b))
+	if sch.If != nil {
+		if thenSub != nil && (sch.If.Bool == nil || *sch.If.Bool) {
+			sch.Then = thenSub
+		}
+		if elseSub != nil && (sch.If.Bool == nil || !*sch.If.Bool) {
+			sch.Else = elseSub
+		}
+	}
+	return i, true
+}
+
+func (fc *fastCompiler) compileSchemaArrayAt(i int, pointerPrefix string, depth int) ([]*jsonschema.Schema, int, bool) {
+	src := fc.src
+	n := len(src)
+	if i >= n || src[i] != '[' {
+		return nil, 0, false
+	}
+	i = skipWS(src, i+1)
+	if i >= n || src[i] == ']' {
+		return nil, 0, false
+	}
+	baseMark := len(fc.pathBuf)
+	fc.pathBuf = append(fc.pathBuf, pointerPrefix...)
+	idxMark := len(fc.pathBuf)
+
+	var buf [16]*jsonschema.Schema
+	items := buf[:0]
+	for idx := 0; ; idx++ {
+		fc.pathBuf = append(fc.pathBuf[:idxMark], smallItoa(idx)...)
+		sub, next, ok := fc.compileSubschemaAt(i, depth)
+		if !ok {
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			return nil, 0, false
+		}
+		items = append(items, sub)
+		i = skipWS(src, next)
+		if i >= n {
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			return nil, 0, false
+		}
+		if src[i] == ',' {
+			i = skipWS(src, i+1)
+			continue
+		}
+		if src[i] == ']' {
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			return fc.copySchemaSlice(items), i + 1, true
+		}
+		fc.pathBuf = fc.pathBuf[:baseMark]
+		return nil, 0, false
+	}
+}
+
+func (fc *fastCompiler) decodeStringArrayAt(i int) ([]string, int, bool) {
+	src := fc.src
+	n := len(src)
+	if i >= n || src[i] != '[' {
+		return nil, 0, false
+	}
+	i = skipWS(src, i+1)
+	if i < n && src[i] == ']' {
+		return []string{}, i + 1, true
+	}
+	var buf [16]string
+	items := buf[:0]
+	var seen map[string]struct{}
+	for {
+		str, next, ok := parseString(src, i)
+		if !ok {
+			return nil, 0, false
+		}
+		if seen == nil {
+			for _, prev := range items {
+				if prev == str {
+					return nil, 0, false
+				}
+			}
+			if len(items) == 16 {
+				seen = make(map[string]struct{}, 32)
+				for _, prev := range items {
+					seen[prev] = struct{}{}
+				}
+				seen[str] = struct{}{}
+			}
+		} else {
+			if _, dup := seen[str]; dup {
+				return nil, 0, false
+			}
+			seen[str] = struct{}{}
+		}
+		items = append(items, str)
+		i = skipWS(src, next)
+		if i >= n {
+			return nil, 0, false
+		}
+		if src[i] == ',' {
+			i = skipWS(src, i+1)
+			continue
+		}
+		if src[i] == ']' {
+			return fc.copyStringSlice(items), i + 1, true
+		}
+		return nil, 0, false
+	}
+}
+
+func parseBoolAt(s string, i int) (bool, int, bool) {
+	n := len(s)
+	if i+4 <= n && s[i:i+4] == "true" {
+		return true, i + 4, true
+	}
+	if i+5 <= n && s[i:i+5] == "false" {
+		return false, i + 5, true
+	}
+	return false, 0, false
+}
+
+func (fc *fastCompiler) parseNonNegIntAt(i int) (*int, int, bool) {
+	end, ok := scanNumber(fc.src, i)
+	if !ok {
+		return nil, 0, false
+	}
+	numStr := fc.src[i:end]
+	if n, ok := parseFastNonNegInt(numStr); ok {
+		return fc.allocInt(n), end, true
+	}
+	// Handle integral floats like 2.0 or 1e2.
+	r, ok := new(big.Rat).SetString(numStr)
 	if !ok || !r.IsInt() || r.Sign() < 0 || !r.Num().IsInt64() {
-		return 0, false
+		return nil, 0, false
 	}
 	v := r.Num().Int64()
 	if v > int64(^uint(0)>>1) {
+		return nil, 0, false
+	}
+	return fc.allocInt(int(v)), end, true
+}
+
+func parseFastNonNegInt(s string) (int, bool) {
+	if len(s) == 0 || len(s) > 18 {
 		return 0, false
 	}
-	return int(v), true
+	n := 0
+	for i := range len(s) {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
 }
 
-func parseRat(b []byte, kind byte) (*big.Rat, bool) {
-	if kind != '0' {
+func parseRatAt(s string, i int) (*big.Rat, int, bool) {
+	end, ok := scanNumber(s, i)
+	if !ok {
+		return nil, 0, false
+	}
+	numStr := s[i:end]
+	if numStr == "0" {
+		return ratZero, end, true
+	}
+	if numStr == "1" {
+		return ratOne, end, true
+	}
+	r, ok := new(big.Rat).SetString(numStr)
+	if !ok {
+		return nil, 0, false
+	}
+	return r, end, true
+}
+
+func parseJSONNumberRat(v any) (*big.Rat, bool) {
+	switch x := v.(type) {
+	case json.Number:
+		return new(big.Rat).SetString(string(x))
+	case float64:
+		r := new(big.Rat).SetFloat64(x)
+		return r, r != nil
+	case int:
+		return big.NewRat(int64(x), 1), true
+	case int64:
+		return big.NewRat(x, 1), true
+	default:
 		return nil, false
 	}
-	r, ok := new(big.Rat).SetString(string(b))
-	return r, ok
-}
-
-func escapePointerToken(tok string) string {
-	if !strings.ContainsAny(tok, "~/") {
-		return tok
-	}
-	tok = strings.ReplaceAll(tok, "~", "~0")
-	return strings.ReplaceAll(tok, "/", "~1")
-}
-
-func unescapePointerToken(tok string) (string, bool) {
-	var sb strings.Builder
-	sb.Grow(len(tok))
-	for i := 0; i < len(tok); i++ {
-		if tok[i] != '~' {
-			sb.WriteByte(tok[i])
-			continue
-		}
-		if i+1 >= len(tok) {
-			return "", false
-		}
-		switch tok[i+1] {
-		case '0':
-			sb.WriteByte('~')
-		case '1':
-			sb.WriteByte('/')
-		default:
-			return "", false
-		}
-		i++
-	}
-	return sb.String(), true
 }
