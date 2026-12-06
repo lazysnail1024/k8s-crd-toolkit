@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"container/list"
 	"fmt"
 	"sync"
 
@@ -13,23 +12,27 @@ type (
 		URI      source.URI
 		Priority Priority
 		owner    *WorkQueue
-		run      *workRun
+		run      uint64
 	}
-	workRun   struct{ retired bool }
 	workEntry struct {
-		job            Job
-		waiting, ready bool
-		run            *workRun
-		element        *list.Element
+		job                    Job
+		waiting, ready, inLane bool
+		retired                bool
+		run                    uint64
+		links                  listLink[workEntry]
 	}
 	WorkQueue struct {
 		mu                                                   sync.Mutex
 		readyCapacity, capacity, readyCount, waiting, cursor int
-		ready, overflow                                      [3]list.List
+		nextRun                                              uint64
+		ready, overflow                                      [3]intrusiveList[workEntry, *workEntry]
 		entries                                              map[source.URI]*workEntry
+		pool                                                 intrusivePool[workEntry, *workEntry]
 		wake                                                 chan struct{}
 	}
 )
+
+func (e *workEntry) link() *listLink[workEntry] { return &e.links }
 
 func NewWorkQueue(readyCapacity, outstandingCapacity int) (*WorkQueue, error) {
 	if readyCapacity <= 0 || outstandingCapacity < readyCapacity {
@@ -48,20 +51,21 @@ func (q *WorkQueue) Put(job Job) error {
 		if len(q.entries) == q.capacity {
 			return ErrLimit
 		}
-		e = &workEntry{job: job}
+		e = q.pool.Alloc()
+		e.job = job
 		q.entries[job.URI] = e
 	}
 	if e.waiting && job.Priority >= e.job.Priority {
 		return nil
 	}
-	if e.element != nil {
+	if e.inLane {
 		q.detach(e)
 	}
 	if !e.waiting {
 		e.waiting, q.waiting = true, q.waiting+1
 	}
 	e.job.Priority = job.Priority
-	if e.run == nil {
+	if e.run == 0 {
 		q.place(e, false, false)
 	}
 	q.refill()
@@ -76,13 +80,13 @@ func (q *WorkQueue) Pop() (WorkTicket, bool) {
 	if !ok {
 		return WorkTicket{}, false
 	}
-	el := q.ready[p].Front()
-	if el == nil {
-		el = q.overflow[p].Front()
+	e := q.ready[p].Front()
+	if e == nil {
+		e = q.overflow[p].Front()
 	}
-	e := el.Value.(*workEntry)
 	q.detach(e)
-	e.waiting, q.waiting, e.run = false, q.waiting-1, &workRun{}
+	q.nextRun++
+	e.waiting, q.waiting, e.run, e.retired = false, q.waiting-1, q.nextRun, false
 	t := WorkTicket{e.job.URI, p, q, e.run}
 	q.refill()
 	return t, true
@@ -91,15 +95,16 @@ func (q *WorkQueue) Complete(ticket WorkTicket) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	e := q.entries[ticket.URI]
-	if ticket.owner != q || ticket.run == nil || e == nil || e.run != ticket.run {
+	if ticket.owner != q || ticket.run == 0 || e == nil || e.run != ticket.run {
 		return false
 	}
-	accepted := !e.run.retired
-	e.run = nil
+	accepted := !e.retired
+	e.run, e.retired = 0, false
 	if e.waiting {
 		q.place(e, false, false)
 	} else {
 		delete(q.entries, ticket.URI)
+		q.pool.Release(e)
 	}
 	q.refill()
 	return accepted
@@ -108,16 +113,17 @@ func (q *WorkQueue) Remove(uri source.URI) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if e := q.entries[uri]; e != nil {
-		if e.element != nil {
+		if e.inLane {
 			q.detach(e)
 		}
 		if e.waiting {
 			e.waiting, q.waiting = false, q.waiting-1
 		}
-		if e.run != nil {
-			e.run.retired = true
+		if e.run != 0 {
+			e.retired = true
 		} else {
 			delete(q.entries, uri)
+			q.pool.Release(e)
 		}
 		q.refill()
 	}
@@ -130,7 +136,7 @@ func (q *WorkQueue) Pending(uri source.URI) bool {
 func (q *WorkQueue) Running(uri source.URI) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.entries[uri] != nil && q.entries[uri].run != nil
+	return q.entries[uri] != nil && q.entries[uri].run != 0
 }
 func (q *WorkQueue) Waiting(uri source.URI) bool {
 	q.mu.Lock()
@@ -143,12 +149,12 @@ func (q *WorkQueue) Wake() <-chan struct{} { return q.wake }
 
 func (q *WorkQueue) detach(e *workEntry) {
 	if e.ready {
-		q.ready[e.job.Priority].Remove(e.element)
+		q.ready[e.job.Priority].Remove(e)
 		q.readyCount--
 	} else {
-		q.overflow[e.job.Priority].Remove(e.element)
+		q.overflow[e.job.Priority].Remove(e)
 	}
-	e.element = nil
+	e.inLane = false
 }
 func (q *WorkQueue) place(e *workEntry, ready, front bool) {
 	lane := &q.overflow[e.job.Priority]
@@ -156,10 +162,11 @@ func (q *WorkQueue) place(e *workEntry, ready, front bool) {
 		lane, q.readyCount = &q.ready[e.job.Priority], q.readyCount+1
 	}
 	e.ready = ready
+	e.inLane = true
 	if front {
-		e.element = lane.PushFront(e)
+		lane.PushFront(e)
 	} else {
-		e.element = lane.PushBack(e)
+		lane.PushBack(e)
 	}
 }
 func (q *WorkQueue) refill() {
@@ -168,8 +175,7 @@ func (q *WorkQueue) refill() {
 			if q.readyCount == q.readyCapacity {
 				displaced := false
 				for lower := Background; lower > p; lower-- {
-					if el := q.ready[lower].Back(); el != nil {
-						d := el.Value.(*workEntry)
+					if d := q.ready[lower].Back(); d != nil {
 						q.detach(d)
 						q.place(d, false, true)
 						displaced = true
@@ -180,7 +186,7 @@ func (q *WorkQueue) refill() {
 					break
 				}
 			}
-			e := q.overflow[p].Front().Value.(*workEntry)
+			e := q.overflow[p].Front()
 			q.detach(e)
 			q.place(e, true, false)
 		}

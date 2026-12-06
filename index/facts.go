@@ -15,29 +15,24 @@ func (i *Index) measure(f Facts) (int, error) {
 		return 0, ErrLimit
 	}
 	bytes := 0
-	add := func(ts ...string) bool {
-		for _, t := range ts {
-			if len(t) > i.limits.Bytes-bytes {
-				return false
-			}
-			bytes += len(t)
-		}
-		return true
-	}
 	for _, s := range f.Symbols {
-		if !add(string(s.ID), string(s.Key), s.Name, s.Kind) {
+		n := len(s.ID) + len(s.Key) + len(s.Name) + len(s.Kind)
+		if len(s.ID) > i.limits.Bytes-bytes || len(s.Key) > i.limits.Bytes-bytes-len(s.ID) || len(s.Name) > i.limits.Bytes-bytes-len(s.ID)-len(s.Key) || n > i.limits.Bytes-bytes {
 			return 0, ErrLimit
 		}
+		bytes += n
 	}
 	for _, r := range f.References {
-		if !add(string(r.Target)) {
+		if len(r.Target) > i.limits.Bytes-bytes {
 			return 0, ErrLimit
 		}
+		bytes += len(r.Target)
 	}
 	for _, k := range f.Dependencies {
-		if !add(string(k)) {
+		if len(k) > i.limits.Bytes-bytes {
 			return 0, ErrLimit
 		}
+		bytes += len(k)
 	}
 	return bytes, nil
 }
@@ -49,12 +44,19 @@ func (i *Index) fits(old *stored, f Facts, bytes int) bool {
 	return len(f.Symbols) <= i.limits.Symbols-syms && useCount(f) <= i.limits.References-uses && bytes <= i.limits.Bytes-strs
 }
 func validate(f Facts) error {
-	ids := make(map[SymbolID]struct{}, len(f.Symbols))
-	for _, s := range f.Symbols {
-		if _, dup := ids[s.ID]; dup || s.ID == "" || s.Key == "" || !validSpan(s.Span) || !validSpan(s.Selection) || s.Selection.Start < s.Span.Start || s.Selection.End > s.Span.End {
+	if len(f.Symbols) == 1 {
+		s := f.Symbols[0]
+		if s.ID == "" || s.Key == "" || !validSpan(s.Span) || !validSpan(s.Selection) || s.Selection.Start < s.Span.Start || s.Selection.End > s.Span.End {
 			return fmt.Errorf("index: invalid or duplicate symbol")
 		}
-		ids[s.ID] = struct{}{}
+	} else if len(f.Symbols) > 1 {
+		ids := make(map[SymbolID]struct{}, len(f.Symbols))
+		for _, s := range f.Symbols {
+			if _, dup := ids[s.ID]; dup || s.ID == "" || s.Key == "" || !validSpan(s.Span) || !validSpan(s.Selection) || s.Selection.Start < s.Span.Start || s.Selection.End > s.Span.End {
+				return fmt.Errorf("index: invalid or duplicate symbol")
+			}
+			ids[s.ID] = struct{}{}
+		}
 	}
 	for _, r := range f.References {
 		if r.Target == "" || !validSpan(r.Span) {
@@ -87,6 +89,9 @@ func sameKeyBag[T any](a, b []T, key func(T) Key) bool {
 	if len(a) == 0 {
 		return true
 	}
+	if len(a) == 1 {
+		return key(a[0]) == key(b[0])
+	}
 	counts := make(map[Key]int, len(a))
 	for _, v := range a {
 		counts[key(v)]++
@@ -100,18 +105,26 @@ func sameKeyBag[T any](a, b []T, key func(T) Key) bool {
 	}
 	return true
 }
+func normSym(s Symbol) Symbol {
+	s.Span, s.Selection = source.Span{}, source.Span{}
+	return s
+}
 func sameMeaning(a, b Facts) bool {
 	if a.SemanticDigest != b.SemanticDigest || len(a.Symbols) != len(b.Symbols) || len(a.References) != len(b.References) || len(a.Dependencies) != len(b.Dependencies) {
 		return false
 	}
-	if len(a.Symbols) > 0 {
+	if len(a.Symbols) == 1 {
+		if normSym(a.Symbols[0]) != normSym(b.Symbols[0]) {
+			return false
+		}
+	} else if len(a.Symbols) > 1 {
 		syms := make(map[SymbolID]Symbol, len(a.Symbols))
 		for _, s := range a.Symbols {
-			s.Span, s.Selection = source.Span{}, source.Span{}
+			s = normSym(s)
 			syms[s.ID] = s
 		}
 		for _, s := range b.Symbols {
-			s.Span, s.Selection = source.Span{}, source.Span{}
+			s = normSym(s)
 			if syms[s.ID] != s {
 				return false
 			}

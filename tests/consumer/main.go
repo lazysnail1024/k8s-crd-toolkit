@@ -246,10 +246,13 @@ func auditCases() {
 	chk(kv{"depth-boundary", snd(parseComplete(ctx, strings.Repeat("[", 256)+"0"+strings.Repeat("]", 256)))}, kv{"document-boundary", e2 == nil && len(v2.Documents()) == 2000}, kv{"recovery-three", e == nil && len(ds) == 3 && ds[0].Complete() && !ds[1].Complete() && ds[2].Complete()}, kv{"issues-copy", len(issues) > 0 && v.Issues()[0].Message != "changed"}, kv{"raw-structure-parse", ok}, kv{"in-flight-deadline", errors.Is(eTo, context.DeadlineExceeded)}, kv{"cancel-return-bounded", time.Since(start) < 5*time.Second})
 }
 func resourceCases() {
-	payload := snap(strings.Repeat("a: [1, 2, 3]\n", 256))
+	fastPayload := snap(strings.Repeat("a: [1, 2, 3]\n", 256))
+	nativePayload := snap("? a\n: [1, 2, 3]\n" + strings.Repeat("a: [1, 2, 3]\n", 255))
 	parse := func() bool {
-		v, e := yamlview.Parse(context.Background(), payload)
-		return e == nil && len(v.Documents()) == 1 && len(v.Documents()[0].Root().Members()) == 256
+		v1, e1 := yamlview.Parse(context.Background(), fastPayload)
+		v2, e2 := yamlview.Parse(context.Background(), nativePayload)
+		return e1 == nil && len(v1.Documents()) == 1 && len(v1.Documents()[0].Root().Members()) == 256 &&
+			e2 == nil && len(v2.Documents()) == 1 && len(v2.Documents()[0].Root().Members()) == 256
 	}
 	for range 100 {
 		if !parse() {
@@ -325,13 +328,13 @@ func resumeCases() {
 			valid = valid && x.Key.Raw() == fmt.Sprint("key", i) && x.Value.Raw() == fmt.Sprint("value", i) && text.String()[sp.Start:sp.End] == x.Value.Raw()
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	start := time.Now()
-	_, e := yamlview.Parse(ctx, snap("head: ok\n"+strings.Repeat("# comment!\n", 70000)+"tail: end\n"))
+	_, e := yamlview.Parse(ctx, snap("? head\n: ok\n"+strings.Repeat("# comment!\n", 250000)+"tail: end\n"))
 	cancel()
 	elapsed := time.Since(start)
 	chk(kv{"resumed-exact-structure", valid}, kv{"comments-deadline", errors.Is(e, context.DeadlineExceeded)}, kv{"comments-cancel-prompt", elapsed < 3*time.Second})
-	emitErr(map[string]any{"commentLines": 70000, "cancelElapsedMS": elapsed.Milliseconds()})
+	emitErr(map[string]any{"commentLines": 250000, "cancelElapsedMS": elapsed.Milliseconds()})
 }
 func retentionCases() {
 	type retentionKey struct{}
@@ -349,9 +352,9 @@ func retentionCases() {
 			runtime.GC()
 		}
 	}
-	const calls, comment, framing = 24, "# comment!\n", "head: ok\ntail: end\n"
+	const calls, comment, framing = 24, "# comment!\n", "? head\n: ok\ntail: end\n"
 	var fin atomic.Int64
-	bg, commentInput, start, resCh := context.Background(), snap("head: ok\n"+strings.Repeat(comment, 70000)+"tail: end\n"), make(chan struct{}), make(chan bool, calls)
+	bg, commentInput, start, resCh := context.Background(), snap("? head\n: ok\n"+strings.Repeat(comment, 120000)+"tail: end\n"), make(chan struct{}), make(chan bool, calls)
 	go func() { time.Sleep(time.Millisecond); close(start) }()
 	began := time.Now()
 	parallel(calls, func(int) {
@@ -369,7 +372,7 @@ func retentionCases() {
 	doc, healthy := parseComplete(bg, "ready: recovered\n")
 	chk(kv{"concurrent-cancellation-results", valid}, kv{"concurrent-cancellation-prompt", elapsed < 3*time.Second}, kv{"idle-parser-contexts-released", fin.Load() == calls}, kv{"parser-usable-after-concurrent-cancellation", healthy && len(doc.Root().Members()) == 1 && doc.Root().Members()[0].Key.Raw() == "ready" && doc.Root().Members()[0].Value.Raw() == "recovered"})
 	emitErr(map[string]any{"concurrentCalls": calls, "cancelElapsedMS": elapsed.Milliseconds(), "finalized": fin.Load()})
-	big := snap("head: ok\n" + strings.Repeat(comment, (5*1024*1024-len(framing))/len(comment)) + "tail: end\n")
+	big := snap("? head\n: ok\n" + strings.Repeat(comment, (5*1024*1024-len(framing))/len(comment)) + "tail: end\n")
 	bgCtx, bgCancel := context.WithTimeout(bg, 2*time.Second)
 	started, completed := make(chan struct{}, 2), make(chan bool, 2)
 	for range 2 {
@@ -411,6 +414,9 @@ func retentionCases() {
 					ctx, cancel = context.WithTimeout(ctx, time.Millisecond)
 				}
 				_, e := yamlview.Parse(ctx, snap(input))
+				if mode == "success" && e == nil {
+					_, e = yamlview.Parse(ctx, snap("? value\n: released\n"))
+				}
 				cancel()
 				ok = ok && ((mode == "success" && e == nil) || (mode == "error" && e != nil) || (mode == "cancel" && errors.Is(e, context.DeadlineExceeded)))
 			}

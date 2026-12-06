@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"container/list"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +29,7 @@ type (
 	directoryWork struct {
 		path                 string
 		priority, discovered bool
+		links                listLink[directoryWork]
 	}
 	directoryCursor struct {
 		work    *directoryWork
@@ -41,18 +41,27 @@ type (
 		roots                []string
 		extensions, excluded map[string]bool
 		maximum              int
-		seen                 map[string]*list.Element
-		pending              list.List
+		seen                 map[string]*directoryWork
+		pending              intrusiveList[directoryWork, *directoryWork]
 		active, paused       *directoryCursor
 		incomplete, closed   bool
 	}
 )
 
+func (w *directoryWork) link() *listLink[directoryWork] { return &w.links }
+
+func joinChild(dir, name string) string {
+	if len(dir) > 0 && dir[len(dir)-1] == filepath.Separator {
+		return dir + name
+	}
+	return dir + string(filepath.Separator) + name
+}
+
 func NewScanner(roots []string, options ScanOptions) (*Scanner, error) {
 	if options.MaxDirectories <= 0 {
 		return nil, fmt.Errorf("workspace: directory limit must be positive")
 	}
-	s := &Scanner{maximum: options.MaxDirectories, seen: map[string]*list.Element{}, extensions: map[string]bool{}, excluded: map[string]bool{}}
+	s := &Scanner{maximum: options.MaxDirectories, seen: map[string]*directoryWork{}, extensions: map[string]bool{}, excluded: map[string]bool{}}
 	for _, ext := range options.Extensions {
 		if len(ext) < 2 || ext[0] != '.' || strings.ContainsAny(ext, `/\`) {
 			return nil, fmt.Errorf("workspace: invalid extension %q", ext)
@@ -85,7 +94,7 @@ func NewScanner(roots []string, options ScanOptions) (*Scanner, error) {
 func (s *Scanner) enqueue(path string, priority, discovered bool) error {
 	if el, exists := s.seen[path]; exists {
 		if priority && el != nil {
-			el.Value.(*directoryWork).priority = true
+			el.priority = true
 			s.pending.MoveToFront(el)
 		}
 		return nil
@@ -93,12 +102,13 @@ func (s *Scanner) enqueue(path string, priority, discovered bool) error {
 	if len(s.seen) >= s.maximum {
 		return ErrLimit
 	}
-	work := &directoryWork{path, priority, discovered}
+	work := &directoryWork{path: path, priority: priority, discovered: discovered}
 	if priority {
-		s.seen[path] = s.pending.PushFront(work)
+		s.pending.PushFront(work)
 	} else {
-		s.seen[path] = s.pending.PushBack(work)
+		s.pending.PushBack(work)
 	}
+	s.seen[path] = work
 	return nil
 }
 func (s *Scanner) relativeRoot(path string) (string, string, bool) {
@@ -133,7 +143,7 @@ func (s *Scanner) Prioritize(directory string) error {
 	return s.enqueue(path, true, false)
 }
 func (s *Scanner) urgent() bool {
-	return s.pending.Front() != nil && s.pending.Front().Value.(*directoryWork).priority
+	return s.pending.Front() != nil && s.pending.Front().priority
 }
 func (s *Scanner) issue(batch *Batch, path string, err error) {
 	s.incomplete, batch.Issues = true, append(batch.Issues, ScanIssue{path, err})
@@ -169,17 +179,16 @@ func (s *Scanner) Next(ctx context.Context, maxWork int) (batch Batch, err error
 				s.active, s.paused = s.paused, nil
 				continue
 			}
-			el := s.pending.Front()
-			if el == nil {
+			work := s.pending.Front()
+			if work == nil {
 				break
 			}
-			work := el.Value.(*directoryWork)
 			file, oerr := s.openDirectory(ctx, work)
 			batch.Visited++
 			if oerr != nil && ctx.Err() != nil {
 				return batch, ctx.Err()
 			}
-			s.pending.Remove(el)
+			s.pending.Remove(work)
 			if oerr != nil {
 				s.seen[work.path] = nil
 				s.issue(&batch, work.path, oerr)
@@ -197,7 +206,7 @@ func (s *Scanner) Next(ctx context.Context, maxWork int) (batch Batch, err error
 			}
 			if typ.IsDir() {
 				if !s.excluded[entry.Name()] {
-					if p := filepath.Join(s.active.work.path, entry.Name()); s.enqueue(p, s.active.work.priority, true) != nil {
+					if p := joinChild(s.active.work.path, entry.Name()); s.enqueue(p, s.active.work.priority, true) != nil {
 						s.issue(&batch, p, ErrLimit)
 					}
 				}
@@ -207,7 +216,7 @@ func (s *Scanner) Next(ctx context.Context, maxWork int) (batch Batch, err error
 				continue
 			}
 			if typ.IsRegular() {
-				batch.Files = append(batch.Files, filepath.Join(s.active.work.path, entry.Name()))
+				batch.Files = append(batch.Files, joinChild(s.active.work.path, entry.Name()))
 			}
 			continue
 		}
@@ -255,7 +264,7 @@ func (s *Scanner) openDirectory(ctx context.Context, work *directoryWork) (*os.F
 	}
 	if rel != "." {
 		for _, part := range strings.Split(rel, string(filepath.Separator)) {
-			cur = filepath.Join(cur, part)
+			cur = joinChild(cur, part)
 			if err := lstat(cur); err != nil {
 				return nil, err
 			}
@@ -272,6 +281,6 @@ func (s *Scanner) Close() error {
 		}
 	}
 	s.active, s.paused, s.seen = nil, nil, nil
-	s.pending.Init()
+	s.pending = intrusiveList[directoryWork, *directoryWork]{}
 	return res
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
@@ -159,6 +160,25 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 		return Result{}, err
 	}
 	syntax, allowance := doc.Root(), options.MaxNodes
+	plainKeys := !strings.ContainsAny(raw, "!&")
+	if plainKeys && !oversizedScalar(syntax) {
+		if val, ok, ferr := fastProjectOrdinary(ctx, raw, options.MaxVisits); ok {
+			if ferr != nil {
+				return Result{}, ferr
+			}
+			out = Result{Value: val}
+			if len(options.Fields) > 0 {
+				out.Fields = map[string]string{}
+				root, _ := out.Value.(map[string]any)
+				for _, key := range options.Fields {
+					if v, ok := root[key].(string); ok {
+						out.Fields[key] = v
+					}
+				}
+			}
+			return out, nil
+		}
+	}
 	var tree yamlv3.Node
 	defer func() {
 		if ctx.Err() != nil || len(options.Fields) == 0 {
@@ -204,25 +224,27 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 	bail(ctx.Err())
 	bailIf(len(tree.Content) != 1, projErr("Expected one YAML document"))
 	bailIf(oversizedScalar(syntax), budgetErr("scalar exceeds 1 MiB limit"))
+	allowFastScalar := plainKeys || strings.IndexByte(raw, '&') >= 0
 	var scalarValues map[*yamlv3.Node]any
 	scalar := func(n *yamlv3.Node) any {
 		if v, ok := scalarValues[n]; ok {
 			return v
 		}
-		v, serr := strictScalar(n)
+		v, serr := strictScalarFast(n, allowFastScalar)
 		bail(serr)
 		if scalarValues == nil {
-			scalarValues = map[*yamlv3.Node]any{}
+			scalarValues = make(map[*yamlv3.Node]any, 16)
 		}
 		scalarValues[n] = v
 		return v
 	}
-	plainKeys := !strings.ContainsAny(raw, "!&")
 	graph, syntaxNodes := false, 0
 	var inspect func(*yamlv3.Node)
 	inspect = func(n *yamlv3.Node) {
 		syntaxNodes++
-		bail(ctx.Err())
+		if syntaxNodes&255 == 0 {
+			bail(ctx.Err())
+		}
 		bailIf(options.RejectExplicitTags && n.Style&yamlv3.TaggedStyle != 0, projErr("explicit YAML tag is not evaluated"))
 		graph = graph || n.Kind == yamlv3.AliasNode || n.Tag == "!!merge"
 		bailIf(n.Tag != "" && !strings.HasPrefix(n.LongTag(), "tag:yaml.org,2002:"), projErr("Custom YAML tags cannot be projected safely"))
@@ -251,6 +273,7 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 		}
 	}
 	inspect(tree.Content[0])
+	bail(ctx.Err())
 	if !graph {
 		bailIf(options.MaxVisits > 0 && syntaxNodes > options.MaxVisits, budgetErr(fmt.Sprintf("alias expansion exceeds %d nodes", options.MaxVisits)))
 		data, yerr := yaml.YAMLToJSONStrict([]byte(raw))
@@ -261,7 +284,7 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 		bail(derr)
 		return Result{Value: value}, ctx.Err()
 	}
-	nodes, shared := map[*yamlv3.Node]yamlview.Node{}, map[*yamlv3.Node]bool{}
+	nodes, shared := make(map[*yamlv3.Node]yamlview.Node, syntaxNodes), map[*yamlv3.Node]bool{}
 	var bind func(*yamlv3.Node, yamlview.Node)
 	bind = func(n *yamlv3.Node, s yamlview.Node) {
 		nodes[n] = s
@@ -280,11 +303,21 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 		}
 	}
 	bind(tree.Content[0], syntax)
-	sharedSpans := map[source.Span]bool{}
+	sharedSpans := make(map[source.Span]bool, len(shared))
 	for node := range shared {
 		sharedSpans[nodes[node].Span()] = true
 	}
 	remaining, visits, active := allowance, 0, map[*yamlv3.Node]bool{}
+	var originArena []Origin
+	allocOrigin := func(o Origin) *Origin {
+		if len(originArena) == cap(originArena) {
+			grow := max(cap(originArena)*2, 64)
+			originArena = make([]Origin, 0, grow)
+		}
+		idx := len(originArena)
+		originArena = append(originArena, o)
+		return &originArena[idx]
+	}
 	step := func(nodeCost bool) {
 		visits++
 		bailIf(options.MaxVisits > 0 && visits > options.MaxVisits, budgetErr(fmt.Sprintf("alias expansion exceeds %d nodes", options.MaxVisits)))
@@ -300,40 +333,46 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 	}
 	var walk func(*yamlv3.Node, int) (any, *Origin)
 	walk = func(n *yamlv3.Node, depth int) (any, *Origin) {
-		bail(ctx.Err())
+		if visits&255 == 0 {
+			bail(ctx.Err())
+		}
 		bailIf(n == nil, projErr("Unresolved YAML alias"))
 		bailIf(depth > 256, budgetErr("expanded YAML depth exceeds 256"))
 		bailIf(active[n], projErr("Recursive YAML aliases cannot be projected"))
 		active[n] = true
-		defer delete(active, n)
 		step(n.Kind != yamlv3.AliasNode)
 		if n.Kind == yamlv3.AliasNode {
 			value, origin := walk(n.Alias, depth)
+			delete(active, n)
 			copy := *origin
 			copy.Node = nodes[n]
 			copy.Kind = "derived"
-			return value, &copy
+			return value, allocOrigin(copy)
 		}
-		origin := &Origin{Node: nodes[n], Kind: "exact"}
+		origin := allocOrigin(Origin{Node: nodes[n], Kind: "exact"})
 		if shared[n] {
 			origin.Kind = "ambiguous"
 		}
 		switch n.Kind {
 		case yamlv3.ScalarNode:
-			return scalar(n), origin
+			v := scalar(n)
+			delete(active, n)
+			return v, origin
 		case yamlv3.SequenceNode:
 			bailIf(n.Tag != "!!seq", projErr("Unsupported sequence tag"))
 			vals := make([]any, 0, len(n.Content))
-			origin.Children = map[string]*Origin{}
+			origin.Children = make(map[string]*Origin, len(n.Content))
 			for i, c := range n.Content {
 				v, o := walk(c, depth+1)
-				vals, origin.Children[fmt.Sprint(i)] = append(vals, v), o
+				vals, origin.Children[strconv.Itoa(i)] = append(vals, v), o
 			}
+			delete(active, n)
 			return vals, origin
 		case yamlv3.MappingNode:
 			bailIf(n.Tag != "!!map" && n.Tag != "!!set", projErr("Unsupported mapping tag"))
-			vals := map[string]any{}
-			origin.Children = map[string]*Origin{}
+			capHint := len(n.Content) / 2
+			vals := make(map[string]any, capHint)
+			origin.Children = make(map[string]*Origin, capHint)
 			var merge *yamlv3.Node
 			for i := 0; i+1 < len(n.Content); i += 2 {
 				key, val := n.Content[i], n.Content[i+1]
@@ -361,6 +400,7 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 				if m, ok := v.(map[string]any); ok {
 					srcs = []mergeSrc{{m, o, nodes[merge]}}
 				} else if seq, ok := v.([]any); ok {
+					srcs = make([]mergeSrc, 0, len(seq))
 					for i, item := range seq {
 						m, ok := item.(map[string]any)
 						bailIf(!ok, projErr("Merge sequence members must be mappings"))
@@ -368,7 +408,7 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 						if merge.Kind == yamlv3.SequenceNode {
 							site = nodes[merge.Content[i]]
 						}
-						srcs = append(srcs, mergeSrc{m, o.Children[fmt.Sprint(i)], site})
+						srcs = append(srcs, mergeSrc{m, o.Children[strconv.Itoa(i)], site})
 					}
 				} else {
 					bail(projErr("Merge value must be a mapping or mapping sequence"))
@@ -378,16 +418,19 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 						if _, exists := vals[name]; !exists {
 							ch := *src.o.Children[name]
 							ch.Kind, ch.Node, ch.Key = "derived", src.s, src.s
-							vals[name], origin.Children[name] = val, &ch
+							vals[name], origin.Children[name] = val, allocOrigin(ch)
 						}
 					}
 				}
 			}
+			delete(active, n)
 			return vals, origin
 		}
+		delete(active, n)
 		bail(projErr("Unsupported YAML node"))
 		return nil, nil
 	}
 	value, origin := walk(tree.Content[0], 0)
+	bail(ctx.Err())
 	return Result{Value: value, Origin: origin, Nodes: allowance - remaining, LogicalNodes: logicalNodes(value), Shared: sharedSpans}, nil
 }

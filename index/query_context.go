@@ -1,10 +1,8 @@
 package index
 
 import (
-	"container/heap"
 	"context"
 	"fmt"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -29,36 +27,48 @@ func (i *Index) SymbolsWithPrefixContext(ctx context.Context, scope Scope, prefi
 		result.State, cursor.member = State{st.generation, st.pending}, st.first
 	}
 	i.mu.RUnlock()
-	kept := &symbolHeap{&SymbolResult{Items: []Definition{}}}
+	kept := SymbolResult{Items: []Definition{}}
+	hasPrefix := len(prefix) > 0
+	hasQuery := len(query) > 0
 	var storage [symbolQueryBatch]Definition
 	for cursor.member != nil {
 		items, used, err := i.symbolBatch(ctx, scope, result.State.Generation, &cursor, maxWork-result.Work, storage[:0])
 		if result.Work += used; err != nil {
 			return result, err
 		}
-		for _, item := range items {
+		for idx := range items {
 			if err := ctx.Err(); err != nil {
+				clear(storage[:len(items)])
 				return result, err
 			}
-			if strings.HasPrefix(string(item.Symbol.Key), string(prefix)) && strings.Contains(item.Symbol.Name, query) {
-				keepSymbol(kept, item, limit)
+			item := items[idx]
+			if kept.Truncated && item.URI > kept.Items[0].URI {
+				continue
+			}
+			if (!hasPrefix || strings.HasPrefix(string(item.Symbol.Key), string(prefix))) && (!hasQuery || strings.Contains(item.Symbol.Name, query)) {
+				keepSymbol(&kept, item, limit)
 			}
 		}
+		clear(storage[:len(items)])
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		clear(storage[:])
-		runtime.Gosched()
 	}
 	if !kept.Truncated {
-		heap.Init(kept)
+		initDefHeap(kept.Items)
 	}
 	items := kept.Items
-	for kept.Len() > 0 {
+	for n := len(items); n > 1; n-- {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		items[kept.Len()-1] = heap.Pop(kept).(Definition)
+		items[0], items[n-1] = items[n-1], items[0]
+		siftDownDef(items, 0, n-1)
+	}
+	if len(items) == 1 {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 	}
 	if err := i.lockSymbolQuery(ctx); err != nil {
 		return result, err

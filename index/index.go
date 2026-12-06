@@ -2,7 +2,6 @@ package index
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -36,6 +35,7 @@ type (
 		pending     int
 	}
 	scopeMember struct {
+		uri            source.URI
 		file           *entry
 		pending        bool
 		previous, next *scopeMember
@@ -186,7 +186,8 @@ func (i *Index) attach(scope Scope, uri source.URI, pending bool) {
 	}
 	m := s.files[uri]
 	if m == nil {
-		m = &scopeMember{file: i.files[uri], previous: s.last}
+		f := i.files[uri]
+		m = &scopeMember{uri: f.uri, file: f, previous: s.last}
 		if s.last != nil {
 			s.last.next = m
 		} else {
@@ -269,5 +270,15 @@ func (i *Index) affected(data *stored, result uriSet) {
 	}
 }
 func sortedURIs(set uriSet) []source.URI {
-	return append([]source.URI{}, slices.Sorted(maps.Keys(set))...)
+	if len(set) == 0 {
+		return []source.URI{}
+	}
+	out := make([]source.URI, 0, len(set))
+	for uri := range set {
+		out = append(out, uri)
+	}
+	if len(out) > 1 {
+		slices.Sort(out)
+	}
+	return out
 }
