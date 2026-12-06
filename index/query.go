@@ -2,7 +2,6 @@ package index
 
 import (
 	"cmp"
-	"container/heap"
 	"fmt"
 	"slices"
 	"strings"
@@ -33,8 +32,9 @@ func (i *Index) GetFile(uri source.URI) (File, bool, State) {
 func (i *Index) Definitions(scope Scope, key Key) ([]Definition, State) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	out := []Definition{}
-	for uri := range i.definitions[lookup{scope, key}] {
+	uris := i.definitions[lookup{scope, key}]
+	out := make([]Definition, 0, len(uris))
+	for uri := range uris {
 		e := i.files[uri]
 		if e.serial != 0 {
 			continue
@@ -45,14 +45,17 @@ func (i *Index) Definitions(scope Scope, key Key) ([]Definition, State) {
 			}
 		}
 	}
-	slices.SortFunc(out, defCmp)
+	if len(out) > 1 {
+		slices.SortFunc(out, defCmp)
+	}
 	return out, i.state(scope)
 }
 func (i *Index) References(scope Scope, key Key) ([]Use, State) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	out := []Use{}
-	for uri := range i.dependencies[lookup{scope, key}] {
+	uris := i.dependencies[lookup{scope, key}]
+	out := make([]Use, 0, len(uris))
+	for uri := range uris {
 		if e := i.files[uri]; e.serial == 0 {
 			for _, r := range e.data.facts.References {
 				if r.Target == key {
@@ -61,9 +64,11 @@ func (i *Index) References(scope Scope, key Key) ([]Use, State) {
 			}
 		}
 	}
-	slices.SortFunc(out, func(a, b Use) int {
-		return cmp.Or(cmp.Compare(a.URI, b.URI), cmp.Compare(a.Reference.Span.Start, b.Reference.Span.Start), cmp.Compare(a.Reference.Span.End, b.Reference.Span.End))
-	})
+	if len(out) > 1 {
+		slices.SortFunc(out, func(a, b Use) int {
+			return cmp.Or(cmp.Compare(a.URI, b.URI), cmp.Compare(a.Reference.Span.Start, b.Reference.Span.Start), cmp.Compare(a.Reference.Span.End, b.Reference.Span.End))
+		})
+	}
 	return out, i.state(scope)
 }
 func (i *Index) Dependents(scope Scope, key Key) ([]source.URI, State) {
@@ -82,46 +87,68 @@ func (i *Index) SymbolsWithPrefix(scope Scope, prefix Key, query string, limit i
 	defer i.mu.RUnlock()
 	res := SymbolResult{Items: []Definition{}, State: i.state(scope)}
 	if s := i.scopes[scope]; s != nil {
-		cands := &symbolHeap{&res}
+		hasPrefix := len(prefix) > 0
+		hasQuery := len(query) > 0
 		for m := s.first; m != nil; m = m.next {
+			if res.Truncated && m.uri > res.Items[0].URI {
+				continue
+			}
 			if e := m.file; e.serial == 0 {
-				for _, s := range e.data.facts.Symbols {
-					if !strings.HasPrefix(string(s.Key), string(prefix)) || !strings.Contains(s.Name, query) {
+				syms := e.data.facts.Symbols
+				for idx := range syms {
+					s := syms[idx]
+					if hasPrefix && !strings.HasPrefix(string(s.Key), string(prefix)) {
 						continue
 					}
-					keepSymbol(cands, Definition{e.uri, e.revision, s}, limit)
+					if hasQuery && !strings.Contains(s.Name, query) {
+						continue
+					}
+					keepSymbol(&res, Definition{e.uri, e.revision, s}, limit)
 				}
 			}
 		}
-		slices.SortFunc(res.Items, defCmp)
+		if len(res.Items) > 1 {
+			slices.SortFunc(res.Items, defCmp)
+		}
 	}
 	return res, nil
 }
 
-type symbolHeap struct{ *SymbolResult }
-
-func (h *symbolHeap) Len() int           { return len(h.Items) }
-func (h *symbolHeap) Less(a, b int) bool { return defCmp(h.Items[b], h.Items[a]) < 0 }
-func (h *symbolHeap) Swap(a, b int)      { h.Items[a], h.Items[b] = h.Items[b], h.Items[a] }
-func (h *symbolHeap) Push(v any)         { h.Items = append(h.Items, v.(Definition)) }
-func (h *symbolHeap) Pop() any {
-	end := len(h.Items) - 1
-	v := h.Items[end]
-	h.Items[end], h.Items = Definition{}, h.Items[:end]
-	return v
+func siftDownDef(items []Definition, i, n int) {
+	for {
+		left := 2*i + 1
+		if left >= n {
+			return
+		}
+		largest := left
+		if right := left + 1; right < n && defCmp(items[largest], items[right]) < 0 {
+			largest = right
+		}
+		if defCmp(items[i], items[largest]) >= 0 {
+			return
+		}
+		items[i], items[largest] = items[largest], items[i]
+		i = largest
+	}
 }
-func keepSymbol(h *symbolHeap, item Definition, limit int) {
-	if h.Len() < limit {
-		h.Items = append(h.Items, item)
+func initDefHeap(items []Definition) {
+	n := len(items)
+	for i := n/2 - 1; i >= 0; i-- {
+		siftDownDef(items, i, n)
+	}
+}
+func keepSymbol(res *SymbolResult, item Definition, limit int) {
+	if len(res.Items) < limit {
+		res.Items = append(res.Items, item)
 		return
 	}
-	if !h.Truncated {
-		h.Truncated = true
-		heap.Init(h)
+	if !res.Truncated {
+		res.Truncated = true
+		initDefHeap(res.Items)
 	}
-	if defCmp(item, h.Items[0]) < 0 {
-		h.Items[0] = item
-		heap.Fix(h, 0)
+	if defCmp(item, res.Items[0]) < 0 {
+		res.Items[0] = item
+		siftDownDef(res.Items, 0, len(res.Items))
 	}
 }
 func defCmp(a, b Definition) int {

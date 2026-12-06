@@ -1,4 +1,4 @@
-# k8s-crd-toolkit v0.0.1-alpha.2
+# k8s-crd-toolkit v0.0.1-alpha.3
 
 The public alpha tag named by `VERSION` is delivered as a **Go module source dependency**; it contains no standalone executable. This tag uses the `toolkit-design-6` contract. This file describes the scope of the tag; for the current implementation on `main`, see the [README](README.md) and the [public contract](CONTRACT.md).
 
@@ -10,46 +10,36 @@ The public alpha tag named by `VERSION` is delivered as a **Go module source dep
 - Incremental definition/reference summaries, cancellable work-bounded symbol queries, stale-result rejection and dependency invalidation.
 - Authoritative open buffers, bounded work queues, batched directory discovery and reconciliation after a complete scan.
 
-## Changes since v0.0.1-alpha.1
+## Changes since v0.0.1-alpha.2
 
-### Contract `toolkit-design-6`
+### Performance and architecture
 
-`toolkit-design-5` (used by `v0.0.1-alpha.1`) is superseded by `toolkit-design-6`. No public Go declaration changed. The revision documents native parser execution:
+All public declarations, input/work/depth budgets, cancellation semantics and `toolkit-design-6` guarantees remain unchanged:
 
-- The native parser lazily starts at most two private workers pinned to OS threads and reuses them for the process lifetime, bounding native allocator thread ownership. They only execute native parsing; application analysis, discovery and Go view construction stay on the caller.
-- Admission observes context cancellation. Once admitted, cancellation is handled by the native parser and all per-call native resources are released before `yamlview.Parse` returns. Idle workers retain no caller text or context.
-- Native parsing yields between 10 ms timeout slices, so one slow call does not occupy a worker for its whole parse.
+- `yamlview`: added a single-pass pure-Go YAML CST fast path with flat pointer-free (`noscan`) arena storage, reducing GC pointer scanning and eliminating CGO crossings for well-formed documents while falling back losslessly to Tree-sitter on uncommon syntax or damage.
+- `yamlview/internal/parser`: switched Tree-sitter to the native libc allocator, replaced O(N^2) child indexing with O(N) `TreeCursor` traversal, cached field names, reused parsers per worker, added lazy idle-reclaiming worker lifecycle management (`Close` and idle OS-thread expiry), and isolated CGO behind `cgo && !purego` / `!cgo || purego` build tags so callers can also compile pure-Go builds (`CGO_ENABLED=0` or `-tags purego`).
+- `yamlvalue`: added a single-pass direct YAML 1.1 projector for ordinary plain-key documents, removing multi-pass re-encoding overhead, and reduced allocations on the anchor/merge graph path.
+- `source` and `edit`: compacted line offset tables to 4 bytes per line (`[]uint32`) with SWAR ASCII/newline scanning, O(1) ASCII coordinate lookups, and single-pass pre-sized edit construction.
+- `schemaquery`: replaced `panic`/`recover` traversal with stack-based error propagation, added bitset type tables and compatibility caching, and avoided redundant validation-error allocations on mismatched finite branches.
+- `index` and `workspace`: eliminated `container/heap` boxing and unnecessary `runtime.Gosched` calls during bounded prefix scans, added URI upper-bound pruning when truncated, and unified `workspace` queues and scanner lists on a generic zero-boxing intrusive list with freelist recycling.
+- Added standard `testing.B` benchmarks across all seven public packages (`go test -bench=. -benchmem ./...`) and differential fuzz suites for the `yamlview` and `yamlvalue` fast paths.
 
-Consumers upgrading from `toolkit-design-5` must still update their contract snapshot and implementation lock explicitly.
+### Repository and verification hygiene
 
-### Performance and simplification
-
-These changes preserve the public contract, input/work/depth budgets, cancellation and safety guards:
-
-- `yamlview`: copying a parse tree avoids redundant native child scans, per-node kind-name allocations and error queries on clean subtrees; tree relocation and issue collection are skipped when unnecessary.
-- `yamlvalue`: proven plain mapping keys skip redundant strict decoding; maps and oversized-scalar recursion are allocated or visited only when needed. A duplicate snapshot check that `Document.ContentSpan` already enforces was removed.
-- `edit`: validated replacements are applied in a single linear pass instead of a quadratic sequence of intermediate strings.
-- `source`, `schemaquery`, `index`, `workspace`: lower allocation line indexing, bitset type summaries, direct scope traversal, and fewer filesystem metadata calls during discovery, while root and prioritized paths keep their per-component symlink checks.
-- Local paired measurements on Linux amd64 (Go 1.27.3, synthetic workloads) showed, for example, a 200-replacement edit about 68x faster with 99% fewer allocated bytes, and repeated YAML parsing about 1.4x faster with roughly half the allocated bytes. These figures describe those workloads, not a latency guarantee for arbitrary inputs.
-
-### Usability
-
-- Edit and scanner errors now report the mismatched revisions, overlapping spans, invalid extension or exclusion values, and the excluded component of a rejected priority path. Error text remains descriptive rather than a stable protocol.
-
-### Verification
-
-- Deterministic fuzz seeds on all five native platforms, Linux mutation fuzz campaigns, property relations, registered behavior ablations and pinned downstream LSP consumers run in the full CI plan. Evidence is bound to the commit, run attempt, lane and platform.
+- Migrated the verification and delivery harness to the standalone pure-Go `tools/devtool` module with AST-enforced repository invariants (`lint-repo`) and vendorless downstream LSP verification.
+- Updated slow-path cancellation and leak tests in `tests/consumer` to exercise both the pure-Go fast path and the native Tree-sitter fallback without weakening any assertion or resource threshold.
+- Verified with Go 1.27.3 across `go vet`, `lint-repo`, full `-race` unit and consumer stages, pure-Go (`CGO_ENABLED=0` and `-tags purego`) builds, deterministic fuzz seeds, `native-consumer` contract inventory, and all 35 registered behavior ablations.
 
 ## Integration requirements and boundaries
 
-- Go 1.27.3; the YAML parser requires CGO and a C compiler for the target platform.
+- Go 1.27.3; full fault-tolerant YAML fallback requires CGO and a C compiler for the target platform (`CGO_ENABLED=1`). Pure-Go builds (`CGO_ENABLED=0` or `-tags purego`) compile without CGO and serve well-formed YAML through the pure-Go fast path.
 - Native verification platforms: Linux amd64/arm64, macOS amd64/arm64 and Windows amd64.
 - The library provides no standalone LSP, Zed extension, Argo-specific rules, schema registry or cluster access.
-- Publishing a tag does not upgrade either plugin. Each records its actual implementation commit and contract in `contracts/toolkit.lock.json`; see [Argo consumers](README.md#argo-consumers).
+- Publishing a tag does not upgrade downstream plugins. Each records its actual implementation commit and contract in `contracts/toolkit.lock.json`; see [Argo consumers](README.md#argo-consumers).
 - Vendoring must retain the grammar's tree-sitter headers, the go-tree-sitter native include and source directories, and third-party licenses and provenance.
 
 ## Relationship between releases and ongoing development
 
-Published tags and releases keep their original contents. Later changes on `main` do not enter `v0.0.1-alpha.2`, and they do not claim that newer tests were run against this tag. The release workflow creates a release only after full main-branch acceptance, only while the accepted commit is still the remote `main`, and only when the tag is unused; existing releases are never overwritten.
+Published tags and releases keep their original contents. Later changes on `main` do not enter `v0.0.1-alpha.3`, and they do not claim that newer tests were run against this tag. The release workflow creates a release only after full main-branch acceptance, only while the accepted commit is still the remote `main`, and only when the tag is unused; existing releases are never overwritten.
 
 A new version must update `VERSION` and this file explicitly and run the current acceptance process in [DEVELOPMENT.md](DEVELOPMENT.md). This project is still alpha; the public interface is not yet stable.

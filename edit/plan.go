@@ -26,7 +26,12 @@ func Apply(base source.Snapshot, next source.Revision, p Plan) (source.Snapshot,
 	if p.BaseRevision != base.Revision() || next <= base.Revision() {
 		return source.Snapshot{}, fmt.Errorf("edit: invalid revision transition")
 	}
-	rs := append([]Replacement(nil), p.Replacements...)
+	rs := p.Replacements
+	if len(rs) == 0 {
+		return base.Apply(next, nil)
+	}
+	sorted := true
+	newLen := len(base.Text())
 	for i, r := range rs {
 		text, err := base.Slice(r.Span)
 		if err != nil {
@@ -35,20 +40,28 @@ func Apply(base source.Snapshot, next source.Revision, p Plan) (source.Snapshot,
 		if text != r.ExpectedText || !utf8.ValidString(r.NewText) {
 			return source.Snapshot{}, fmt.Errorf("edit: replacement %d invalid", i)
 		}
+		newLen += len(r.NewText) - (r.Span.End - r.Span.Start)
+		if i > 0 {
+			prev := rs[i-1].Span
+			if r.Span.Start < prev.Start || (r.Span.Start == prev.Start && r.Span.End < prev.End) {
+				sorted = false
+			}
+		}
 	}
-	slices.SortFunc(rs, func(a, b Replacement) int {
-		return cmp.Or(cmp.Compare(a.Span.Start, b.Span.Start), cmp.Compare(a.Span.End, b.Span.End))
-	})
+	if !sorted {
+		rs = append([]Replacement(nil), p.Replacements...)
+		slices.SortFunc(rs, func(a, b Replacement) int {
+			return cmp.Or(cmp.Compare(a.Span.Start, b.Span.Start), cmp.Compare(a.Span.End, b.Span.End))
+		})
+	}
 	for i := 1; i < len(rs); i++ {
 		if a, b := rs[i-1].Span, rs[i].Span; b.Start < a.End || (a.Start == a.End && b.Start == b.End && a.Start == b.Start) {
 			return source.Snapshot{}, fmt.Errorf("edit: overlapping replacements")
 		}
 	}
 	text := base.Text()
-	if len(rs) == 0 {
-		return source.New(base.URI(), next, text)
-	}
 	var b strings.Builder
+	b.Grow(newLen)
 	cursor := 0
 	for _, r := range rs {
 		b.WriteString(text[cursor:r.Span.Start])

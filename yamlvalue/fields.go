@@ -10,9 +10,8 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-func plainIdentifierKey(n *yamlv3.Node) (string, bool) {
-	key := n.Value
-	if n.Kind != yamlv3.ScalarNode || n.Tag != "!!str" || n.Style != 0 || n.Anchor != "" || len(key) == 0 || len(key) > 128 {
+func plainIdentifierKeyStr(key string) (string, bool) {
+	if len(key) == 0 || len(key) > 128 {
 		return "", false
 	}
 	for i := range len(key) {
@@ -21,14 +20,87 @@ func plainIdentifierKey(n *yamlv3.Node) (string, bool) {
 		}
 	}
 	if len(key) <= 5 {
-		switch strings.ToLower(key) {
-		case "y", "n", "yes", "no", "on", "off", "true", "false", "null":
-			return "", false
+		switch key[0] {
+		case 'y', 'Y', 'n', 'N', 'o', 'O', 't', 'T', 'f', 'F':
+			switch strings.ToLower(key) {
+			case "y", "n", "yes", "no", "on", "off", "true", "false", "null":
+				return "", false
+			}
 		}
 	}
 	return key, true
 }
-func strictScalar(n *yamlv3.Node) (any, error) {
+func plainIdentifierKey(n *yamlv3.Node) (string, bool) {
+	if n.Kind != yamlv3.ScalarNode || n.Tag != "!!str" || n.Style != 0 || n.Anchor != "" {
+		return "", false
+	}
+	return plainIdentifierKeyStr(n.Value)
+}
+
+// resolveYAML11Plain resolves a plain untagged YAML scalar using the exact
+// rules of go.yaml.in/yaml/v2/resolve.go for common types (strings, booleans,
+// null, base-10 integers). Exotic forms (timestamps, floats, hex/octal/binary,
+// underscores, leading +, .nan/.inf, merge <<) return ok=false so callers fall
+// back to yaml.YAMLToJSONStrict.
+func resolveYAML11Plain(text string) (any, bool) {
+	if len(text) == 0 {
+		return nil, true
+	}
+	c := text[0]
+	switch c {
+	case 'y', 'Y', 'n', 'N', 't', 'T', 'f', 'F', 'o', 'O', '~':
+		switch text {
+		case "y", "Y", "yes", "Yes", "YES", "true", "True", "TRUE", "on", "On", "ON":
+			return true, true
+		case "n", "N", "no", "No", "NO", "false", "False", "FALSE", "off", "Off", "OFF":
+			return false, true
+		case "~", "null", "Null", "NULL":
+			return nil, true
+		}
+		return text, true
+	case '-':
+		if len(text) == 1 || (text[1] != '.' && (text[1] < '0' || text[1] > '9')) {
+			return text, true
+		}
+		if isSimpleDecimalInt(text) {
+			return json.Number(text), true
+		}
+		return nil, false
+	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		if isSimpleDecimalInt(text) {
+			return json.Number(text), true
+		}
+		return nil, false
+	case '+', '.', '<':
+		return nil, false
+	default:
+		return text, true
+	}
+}
+
+func isSimpleDecimalInt(s string) bool {
+	i := 0
+	if s[0] == '-' {
+		i = 1
+		if i == len(s) {
+			return false
+		}
+	}
+	if len(s)-i > 18 {
+		return false
+	}
+	if s[i] == '0' {
+		return i == 0 && len(s) == 1
+	}
+	for ; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func strictScalarFast(n *yamlv3.Node, allowFast bool) (any, error) {
 	if n == nil || n.Kind != yamlv3.ScalarNode || (n.Tag != "" && !strings.HasPrefix(n.LongTag(), "tag:yaml.org,2002:")) {
 		return nil, projErr("Only standard YAML scalars can establish values")
 	}
@@ -38,6 +110,17 @@ func strictScalar(n *yamlv3.Node) (any, error) {
 	if n.Tag == "!!str" && n.Style&(yamlv3.TaggedStyle|yamlv3.DoubleQuotedStyle|yamlv3.SingleQuotedStyle|yamlv3.LiteralStyle|yamlv3.FoldedStyle) != 0 {
 		return n.Value, nil
 	}
+	if allowFast && n.Style == 0 {
+		if v, ok := resolveYAML11Plain(n.Value); ok {
+			return v, nil
+		}
+	}
+	return strictScalarSlow(n)
+}
+func strictScalar(n *yamlv3.Node) (any, error) {
+	return strictScalarFast(n, true)
+}
+func strictScalarSlow(n *yamlv3.Node) (any, error) {
 	text := n.Value
 	if n.Style&yamlv3.TaggedStyle != 0 {
 		quoted, _ := json.Marshal(n.Value)
