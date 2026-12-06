@@ -58,7 +58,7 @@ func main() {
 }
 ```
 
-Requires **Go 1.27.3**, `CGO_ENABLED=1`, and a native C compiler (for the embedded Tree-sitter YAML grammar). Exact public signatures, cancellation semantics, and budgets are specified in [CONTRACT.md](CONTRACT.md) (current contract `toolkit-design-6`, release `v0.0.1-alpha.2`).
+Requires **Go 1.27.3**, `CGO_ENABLED=1`, and a native C compiler (for the embedded Tree-sitter YAML grammar). Exact public signatures, cancellation semantics, and budgets are specified in [CONTRACT.md](CONTRACT.md) (current contract `toolkit-design-6`, release `v0.0.1-alpha.3`).
 
 ## Design Guarantees
 
@@ -81,7 +81,7 @@ Each consumer pins an immutable module version and hash-checked contract snapsho
 
 - [Public API contract (`toolkit-design-6`)](CONTRACT.md)
 - [Contributor build, lint & test guide](DEVELOPMENT.md)
-- [Release notes (`v0.0.1-alpha.2`)](RELEASE_NOTES.md)
+- [Release notes (`v0.0.1-alpha.3`)](RELEASE_NOTES.md)
 - [Embedded YAML grammar provenance & bounded-scanner patch](yamlview/internal/parser/grammar/README.md)
 
 First-party code and documentation are licensed under [MIT](LICENSE). Third-party Go dependencies (`go-tree-sitter`, `jsonschema/v6`, `yaml.v3`, `sigs.k8s.io/yaml`) and the embedded `tree-sitter-yaml` grammar retain their upstream licenses.
