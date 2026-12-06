@@ -3,17 +3,16 @@ package yamlvalue
 import (
 	"context"
 	"strings"
+
+	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
 )
 
 const fastProjMaxDepth = 240
 
 const (
-	fpBad      uint8 = 1 << 0
-	fpEOL      uint8 = 1 << 1
-	fpTab      uint8 = 1 << 2
-	fpColon    uint8 = 1 << 3
-	fpHash     uint8 = 1 << 4
-	fpFlowStop uint8 = 1 << 5
+	fpBad uint8 = 1 << 0
+	fpEOL uint8 = 1 << 1
+	fpTab uint8 = 1 << 2
 )
 
 var fpClass [256]uint8
@@ -29,78 +28,45 @@ func init() {
 		} else if b < 0x20 || b == 0x7f || b >= 0x80 {
 			f |= fpBad
 		}
-		switch b {
-		case ':':
-			f |= fpColon
-		case '#':
-			f |= fpHash
-		case ',', ']', '}', '[', '{', '?':
-			f |= fpFlowStop
-		}
 		fpClass[i] = f
 	}
 }
 
-const (
-	fpBlockKeyMask = fpBad | fpEOL | fpTab | fpColon | fpHash
-	fpBlockValMask = fpBad | fpEOL | fpTab | fpColon | fpHash
-	fpFlowKeyMask  = fpBad | fpEOL | fpTab | fpColon | fpHash | fpFlowStop
-	fpFlowValMask  = fpBad | fpEOL | fpTab | fpColon | fpHash | fpFlowStop
-	fpCommentMask  = fpBad | fpEOL
-)
-
-type fastProjector struct {
+type viewProjector struct {
 	ctx       context.Context
-	text      string
-	pos       int
-	n         int
+	raw       string
+	rawStart  int
 	visits    int
 	maxVisits int
 }
 
-// fastProjectOrdinary parses an ordinary single YAML document (no tags,
-// anchors, aliases, or merges) directly into JSON-compatible Go values in one
-// pass, avoiding yaml.v3 + yaml/v2 + json.Marshal + json.Decoder round-trips.
-// On any error, ambiguity, or uncommon construct, it returns ok=false so
-// Project falls back to the pinned decoder path.
-func fastProjectOrdinary(ctx context.Context, raw string, maxVisits int) (any, bool, error) {
+// fastProjectFromView projects an ordinary single YAML document (no tags,
+// anchors, aliases, or merges) directly from its already-parsed yamlview CST,
+// avoiding both a second full-text YAML lexing pass and multi-pass yaml.v3 /
+// yaml/v2 / json round-trips. On any ambiguity or uncommon construct, it
+// returns ok=false so Project falls back to the pinned decoder path.
+func fastProjectFromView(ctx context.Context, raw string, rawStart int, root yamlview.Node, maxVisits int) (any, bool, error) {
 	if len(raw) == 0 || len(raw) > 1024*1024 {
 		return nil, false, nil
 	}
 	if len(raw) >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf {
 		return nil, false, nil
 	}
-	p := fastProjector{
-		ctx:       ctx,
-		text:      raw,
-		n:         len(raw),
-		maxVisits: maxVisits,
-	}
-	_, contentPos, col, eof, docMark, ok := p.skipTrivia()
-	if !ok {
-		return nil, false, p.ctx.Err()
-	}
-	if docMark {
-		p.pos = contentPos + 3
-		if !p.consumeRestOfLine() {
-			return nil, false, p.ctx.Err()
-		}
-		_, contentPos, col, eof, docMark, ok = p.skipTrivia()
-		if !ok || docMark {
-			return nil, false, p.ctx.Err()
-		}
-	}
-	if eof {
-		// Empty document projects to nil; delegate to fallback for exact visit/empty rules.
+	kind := root.Kind()
+	if kind != yamlview.Mapping && kind != yamlview.Sequence {
 		return nil, false, nil
 	}
-	p.pos = contentPos
-	val, ok := p.parseRoot(col)
-	if !ok {
-		return nil, false, p.ctx.Err()
+	if !fpPreflightRaw(raw) {
+		return nil, false, nil
 	}
-	_, _, _, nextEOF, _, ok := p.skipTrivia()
-	if !ok || !nextEOF {
+	p := viewProjector{
+		ctx:       ctx,
+		raw:       raw,
+		rawStart:  rawStart,
+		maxVisits: maxVisits,
+	}
+	val, ok := p.projectNode(root, 0, false, false)
+	if !ok {
 		return nil, false, p.ctx.Err()
 	}
 	if err := ctx.Err(); err != nil {
@@ -109,13 +75,318 @@ func fastProjectOrdinary(ctx context.Context, raw string, maxVisits int) (any, b
 	return val, true, nil
 }
 
-func (p *fastProjector) visit() bool {
+// fpPreflightRaw checks that raw contains no tabs, unsafe control/Unicode
+// line-break bytes, directives, explicit keys, or document end markers that
+// could cause YAML 1.1 strict decoding to diverge from the yamlview CST.
+func fpPreflightRaw(raw string) bool {
+	n := len(raw)
+	atLineStart := true
+	seenDocStart := false
+	seenContent := false
+	for i := 0; i < n; i++ {
+		b := raw[i]
+		if f := fpClass[b]; f != 0 {
+			if f&fpTab != 0 {
+				return false
+			}
+			if f&fpEOL != 0 {
+				if b == '\r' {
+					if i+1 >= n || raw[i+1] != '\n' {
+						return false
+					}
+					i++
+				}
+				atLineStart = true
+				continue
+			}
+			if fpIsBadSlow(raw, i) {
+				return false
+			}
+		}
+		if atLineStart {
+			if b == '%' || b == '?' {
+				return false
+			}
+			if b == '.' && fpIsMarker(raw, i, '.') {
+				return false
+			}
+			if b == '-' && fpIsMarker(raw, i, '-') {
+				if seenDocStart || seenContent {
+					return false
+				}
+				seenDocStart = true
+				atLineStart = false
+				continue
+			}
+			if b != ' ' && b != '#' {
+				seenContent = true
+			}
+			atLineStart = false
+		}
+	}
+	return true
+}
+
+func (p *viewProjector) visit() bool {
 	p.visits++
 	if p.maxVisits > 0 && p.visits > p.maxVisits {
 		return false
 	}
 	if p.visits&255 == 0 && p.ctx.Err() != nil {
 		return false
+	}
+	return true
+}
+
+func (p *viewProjector) projectNode(n yamlview.Node, depth int, inFlow bool, inFlowMapVal bool) (any, bool) {
+	if depth > fastProjMaxDepth || n.Damaged() {
+		return nil, false
+	}
+	switch n.Kind() {
+	case yamlview.Empty:
+		if inFlowMapVal {
+			return nil, false
+		}
+		if !p.visit() {
+			return nil, false
+		}
+		return nil, true
+
+	case yamlview.Mapping:
+		if !p.visit() {
+			return nil, false
+		}
+		nRaw := n.Raw()
+		isFlow := len(nRaw) > 0 && nRaw[0] == '{'
+		childFlow := inFlow || isFlow
+		cnt := n.MemberCount()
+		if isFlow && !p.verifyFlowMapStructure(n) {
+			return nil, false
+		}
+		out := make(map[string]any, cnt)
+		for i := range cnt {
+			m := n.MemberAt(i)
+			key, ok := p.decodeKey(m.Key, childFlow)
+			if !ok {
+				return nil, false
+			}
+			if _, dup := out[key]; dup {
+				return nil, false
+			}
+			var val any
+			if isFlow && m.Value.Kind() == yamlview.Empty {
+				if !p.visit() {
+					return nil, false
+				}
+				val = nil
+			} else {
+				val, ok = p.projectNode(m.Value, depth+1, childFlow, isFlow)
+				if !ok {
+					return nil, false
+				}
+			}
+			out[key] = val
+		}
+		return out, true
+
+	case yamlview.Sequence:
+		if !p.visit() {
+			return nil, false
+		}
+		nRaw := n.Raw()
+		isFlow := len(nRaw) > 0 && nRaw[0] == '['
+		childFlow := inFlow || isFlow
+		cnt := n.ElementCount()
+		if isFlow && cnt == 0 && (len(nRaw) < 2 || nRaw[len(nRaw)-1] != ']' || strings.Trim(nRaw[1:len(nRaw)-1], " \r\n") != "") {
+			return nil, false
+		}
+		out := make([]any, cnt)
+		for i := range cnt {
+			val, ok := p.projectNode(n.ElementAt(i), depth+1, childFlow, false)
+			if !ok {
+				return nil, false
+			}
+			out[i] = val
+		}
+		return out, true
+
+	case yamlview.Scalar:
+		if !p.visit() {
+			return nil, false
+		}
+		return decodeScalarNode(n.Raw(), inFlow)
+
+	default:
+		return nil, false
+	}
+}
+
+func fpSkipFlowWS(s string, i, end int) int {
+	for i < end {
+		c := s[i]
+		if c == ' ' || c == '\n' || c == '\r' {
+			i++
+			continue
+		}
+		if c == '#' && (i == 0 || s[i-1] == ' ' || s[i-1] == '\n' || s[i-1] == '\r') {
+			for i < end && s[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		break
+	}
+	return i
+}
+
+// verifyFlowMapStructure checks that a flow mapping CST contains no omitted
+// bare entries (such as "{00, a: 1}") and that empty flow values have valid
+// whitespace after ':'.
+func (p *viewProjector) verifyFlowMapStructure(n yamlview.Node) bool {
+	s := n.Raw()
+	if len(s) < 2 || s[0] != '{' || s[len(s)-1] != '}' {
+		return false
+	}
+	base := n.Span().Start
+	end := len(s) - 1
+	pos := 1
+	cnt := n.MemberCount()
+	for i := range cnt {
+		m := n.MemberAt(i)
+		ks := m.Key.Span()
+		kStart, kEnd := ks.Start-base, ks.End-base
+		if kStart < pos || kEnd > end || kStart >= kEnd {
+			return false
+		}
+		pos = fpSkipFlowWS(s, pos, kStart)
+		if i > 0 {
+			if pos >= kStart || s[pos] != ',' {
+				return false
+			}
+			pos = fpSkipFlowWS(s, pos+1, kStart)
+		}
+		if pos != kStart {
+			return false
+		}
+		pos = fpSkipFlowWS(s, kEnd, end)
+		if pos >= end || s[pos] != ':' {
+			return false
+		}
+		pos++
+		if m.Value.Kind() == yamlview.Empty {
+			if pos >= end || (s[pos] != ' ' && s[pos] != '\n' && s[pos] != '\r') {
+				return false
+			}
+			continue
+		}
+		vs := m.Value.Span()
+		vStart, vEnd := vs.Start-base, vs.End-base
+		if vStart < pos || vEnd > end || vStart >= vEnd {
+			return false
+		}
+		if m.Key.Raw()[0] != '"' && m.Key.Raw()[0] != '\'' && pos == vStart {
+			return false
+		}
+		if fpSkipFlowWS(s, pos, vStart) != vStart {
+			return false
+		}
+		pos = vEnd
+	}
+	pos = fpSkipFlowWS(s, pos, end)
+	if cnt > 0 && pos < end && s[pos] == ',' {
+		pos = fpSkipFlowWS(s, pos+1, end)
+	}
+	return pos == end
+}
+
+func (p *viewProjector) decodeKey(k yamlview.Node, inFlow bool) (string, bool) {
+	if k.Damaged() || k.Kind() != yamlview.Scalar {
+		return "", false
+	}
+	if !p.visit() {
+		return "", false
+	}
+	s := k.Raw()
+	if len(s) == 0 {
+		return "", false
+	}
+	switch s[0] {
+	case '"':
+		end, ok := fpScanDoubleQuoted(s, 0)
+		if !ok || end != len(s) {
+			return "", false
+		}
+		return fpDecodeDoubleQuoted(s, 0, end)
+	case '\'':
+		end, ok := fpScanSingleQuoted(s, 0)
+		if !ok || end != len(s) {
+			return "", false
+		}
+		return fpDecodeSingleQuoted(s, 0, end), true
+	case '|', '>', '{', '[', '}', ']', ',', '?', '!', '&', '*', '@', '`', '%', '#', ':':
+		return "", false
+	}
+	if !isSafePlainScalar(s, inFlow) {
+		return "", false
+	}
+	return resolvePlainKey(s)
+}
+
+func decodeScalarNode(s string, inFlow bool) (any, bool) {
+	if len(s) == 0 {
+		return nil, false
+	}
+	switch s[0] {
+	case '"':
+		end, ok := fpScanDoubleQuoted(s, 0)
+		if !ok || end != len(s) {
+			return nil, false
+		}
+		return fpDecodeDoubleQuoted(s, 0, end)
+	case '\'':
+		end, ok := fpScanSingleQuoted(s, 0)
+		if !ok || end != len(s) {
+			return nil, false
+		}
+		return fpDecodeSingleQuoted(s, 0, end), true
+	case '|', '>', '{', '[', '}', ']', ',', '?', '!', '&', '*', '@', '`', '%', '#':
+		return nil, false
+	case ':':
+		if inFlow || len(s) == 1 || s[1] == ' ' || s[1] == '\n' || s[1] == '\r' || s[1] == ':' {
+			return nil, false
+		}
+	case '-':
+		if len(s) == 1 || s[1] == ' ' || s[1] == '\n' || s[1] == '\r' || (inFlow && (s[1] == ',' || s[1] == ']' || s[1] == '}' || s[1] == '[' || s[1] == '{')) {
+			return nil, false
+		}
+	}
+	if !isSafePlainScalar(s, inFlow) {
+		return nil, false
+	}
+	return resolveYAML11Plain(s)
+}
+
+func isSafePlainScalar(s string, inFlow bool) bool {
+	n := len(s)
+	for i := 0; i < n; i++ {
+		b := s[i]
+		if b == '\n' || b == '\r' || b == '\t' {
+			return false
+		}
+		if b == ':' {
+			if i+1 == n || s[i+1] == ' ' {
+				return false
+			}
+			if inFlow && (s[i+1] == ',' || s[i+1] == ']' || s[i+1] == '}') {
+				return false
+			}
+		}
+		if b == '#' && i > 0 && s[i-1] == ' ' {
+			return false
+		}
+		if inFlow && (b == '?' || b == ',' || b == '[' || b == ']' || b == '{' || b == '}') {
+			return false
+		}
 	}
 	return true
 }
@@ -146,216 +417,6 @@ func fpIsMarker(text string, i int, mark byte) bool {
 	}
 	c := text[i+3]
 	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
-}
-
-func fpIsDash(text string, i int) bool {
-	if i >= len(text) || text[i] != '-' {
-		return false
-	}
-	if i+1 == len(text) {
-		return true
-	}
-	c := text[i+1]
-	return c == ' ' || c == '\r' || c == '\n'
-}
-
-func fpSpaceOrBreak(c byte) bool {
-	return c == ' ' || c == '\r' || c == '\n'
-}
-
-func fpFlowColonFollow(c byte) bool {
-	return c == ' ' || c == '\r' || c == '\n' || c == ',' || c == '}' || c == ']'
-}
-
-func (p *fastProjector) consumeEOL() bool {
-	if p.pos >= p.n {
-		return true
-	}
-	if p.text[p.pos] == '\n' {
-		p.pos++
-		return true
-	}
-	if p.text[p.pos] == '\r' && p.pos+1 < p.n && p.text[p.pos+1] == '\n' {
-		p.pos += 2
-		return true
-	}
-	return false
-}
-
-func (p *fastProjector) consumeRestOfLine() bool {
-	text, n, i := p.text, p.n, p.pos
-	if i < n && text[i] == '\n' {
-		p.pos = i + 1
-		return true
-	}
-	for i < n && text[i] == ' ' {
-		i++
-	}
-	if i < n && text[i] == '#' {
-		if i == p.pos && (i == 0 || (text[i-1] != ' ' && text[i-1] != '\n')) {
-			return false
-		}
-		for i < n {
-			if f := fpClass[text[i]]; f&fpCommentMask != 0 {
-				if f&fpEOL != 0 {
-					break
-				}
-				if fpIsBadSlow(text, i) {
-					return false
-				}
-			}
-			i++
-		}
-	}
-	p.pos = i
-	return p.consumeEOL()
-}
-
-func (p *fastProjector) skipTrivia() (int, int, int, bool, bool, bool) {
-	text, n := p.text, p.n
-	for {
-		if p.pos >= n {
-			return n, n, 0, true, false, true
-		}
-		lineStart := p.pos
-		i := lineStart
-		for i < n && text[i] == ' ' {
-			i++
-		}
-		if i >= n {
-			p.pos = n
-			return n, n, 0, true, false, true
-		}
-		c := text[i]
-		if c == '\n' {
-			p.pos = i + 1
-			continue
-		}
-		if c == '\r' {
-			if i+1 < n && text[i+1] == '\n' {
-				p.pos = i + 2
-				continue
-			}
-			return 0, 0, 0, false, false, false
-		}
-		if c == '\t' {
-			return 0, 0, 0, false, false, false
-		}
-		if c == '#' {
-			for i < n {
-				if f := fpClass[text[i]]; f&fpCommentMask != 0 {
-					if f&fpEOL != 0 {
-						break
-					}
-					if fpIsBadSlow(text, i) {
-						return 0, 0, 0, false, false, false
-					}
-				}
-				i++
-			}
-			p.pos = i
-			if !p.consumeEOL() {
-				return 0, 0, 0, false, false, false
-			}
-			continue
-		}
-		col := i - lineStart
-		if col == 0 {
-			if c == '%' {
-				return 0, 0, 0, false, false, false
-			}
-			if c == '-' && fpIsMarker(text, lineStart, '-') {
-				p.pos = lineStart
-				return lineStart, lineStart, 0, false, true, true
-			}
-			if c == '.' && fpIsMarker(text, lineStart, '.') {
-				return 0, 0, 0, false, false, false
-			}
-		}
-		p.pos = lineStart
-		return lineStart, i, col, false, false, true
-	}
-}
-
-func (p *fastProjector) parseRoot(col int) (any, bool) {
-	c := p.text[p.pos]
-	if fpIsDash(p.text, p.pos) {
-		return p.parseBlockSeq(col, 1)
-	}
-	if c == '{' {
-		v, ok := p.parseFlowMap(1)
-		if !ok || !p.consumeRestOfLine() {
-			return nil, false
-		}
-		return v, true
-	}
-	if c == '[' {
-		v, ok := p.parseFlowSeq(1)
-		if !ok || !p.consumeRestOfLine() {
-			return nil, false
-		}
-		return v, true
-	}
-	if c == '!' || c == '?' || c == '&' || c == '*' || c == '@' || c == '`' || c == '%' || c == '|' || c == '>' {
-		return nil, false
-	}
-	if p.looksLikeMap(p.pos) {
-		return p.parseBlockMap(col, 1)
-	}
-	return nil, false
-}
-
-func (p *fastProjector) looksLikeMap(start int) bool {
-	text, n := p.text, p.n
-	if start >= n {
-		return false
-	}
-	switch text[start] {
-	case '"':
-		end, ok := fpScanDoubleQuoted(text, start)
-		return ok && fpHasColonAfter(text, end)
-	case '\'':
-		end, ok := fpScanSingleQuoted(text, start)
-		return ok && fpHasColonAfter(text, end)
-	case '{', '[', '}', ']', '?', '!', '&', '*', '|', '>', '@', '`', '%', '#', ',', '-', ':':
-		return false
-	}
-	i := start
-	for i < n {
-		f := fpClass[text[i]]
-		if f&fpBlockKeyMask == 0 {
-			i++
-			continue
-		}
-		if f&fpColon != 0 {
-			if i+1 == n || fpSpaceOrBreak(text[i+1]) {
-				return i > start
-			}
-			i++
-			continue
-		}
-		if f&fpHash != 0 {
-			if i > start && text[i-1] == ' ' {
-				return false
-			}
-			i++
-			continue
-		}
-		if f&fpBad != 0 && !fpIsBadSlow(text, i) {
-			i++
-			continue
-		}
-		return false
-	}
-	return false
-}
-
-func fpHasColonAfter(text string, i int) bool {
-	n := len(text)
-	for i < n && text[i] == ' ' {
-		i++
-	}
-	return i < n && text[i] == ':' && (i+1 == n || fpSpaceOrBreak(text[i+1]))
 }
 
 func fpScanDoubleQuoted(text string, start int) (int, bool) {
@@ -466,748 +527,4 @@ func resolvePlainKey(rawKey string) (string, bool) {
 	}
 	s, isStr := v.(string)
 	return s, isStr
-}
-
-func (p *fastProjector) fastNextSameCol(col int) (int, bool) {
-	text, n, i := p.text, p.n, p.pos
-	if i+col >= n {
-		return 0, false
-	}
-	for k := range col {
-		if text[i+k] != ' ' {
-			return 0, false
-		}
-	}
-	c := text[i+col]
-	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9') {
-		return i + col, true
-	}
-	return 0, false
-}
-
-func (p *fastProjector) parseBlockMap(col int, depth int) (map[string]any, bool) {
-	if depth > fastProjMaxDepth || !p.visit() {
-		return nil, false
-	}
-	out := make(map[string]any, 4)
-	text, n := p.text, p.n
-
-	for {
-		key, ok := p.parseBlockKey()
-		if !ok {
-			return nil, false
-		}
-		if _, dup := out[key]; dup {
-			return nil, false
-		}
-		for p.pos < n && text[p.pos] == ' ' {
-			p.pos++
-		}
-		if p.pos >= n || text[p.pos] != ':' {
-			return nil, false
-		}
-		p.pos++
-		if p.pos < n && !fpSpaceOrBreak(text[p.pos]) {
-			return nil, false
-		}
-		for p.pos < n && text[p.pos] == ' ' {
-			p.pos++
-		}
-
-		var val any
-		if p.pos >= n || text[p.pos] == '\n' || text[p.pos] == '\r' || text[p.pos] == '#' {
-			if !p.consumeRestOfLine() {
-				return nil, false
-			}
-			saved := p.pos
-			_, nextContent, nextCol, nextEOF, nextMark, ok := p.skipTrivia()
-			if !ok {
-				return nil, false
-			}
-			if !nextEOF && !nextMark && (nextCol > col || (nextCol == col && fpIsDash(text, nextContent))) {
-				p.pos = nextContent
-				val, ok = p.parseIndentedBlock(nextCol, col, true, depth)
-				if !ok {
-					return nil, false
-				}
-			} else {
-				p.pos = saved
-				if !p.visit() {
-					return nil, false
-				}
-				val = nil
-			}
-		} else {
-			if text[p.pos] == '\t' {
-				return nil, false
-			}
-			val, ok = p.parseInlineVal(col, depth)
-			if !ok {
-				return nil, false
-			}
-		}
-
-		out[key] = val
-
-		if nextPos, fast := p.fastNextSameCol(col); fast {
-			p.pos = nextPos
-			continue
-		}
-		saved := p.pos
-		_, nextContent, nextCol, nextEOF, nextMark, ok := p.skipTrivia()
-		if !ok {
-			return nil, false
-		}
-		if nextEOF || nextMark || nextCol < col {
-			p.pos = saved
-			break
-		}
-		if nextCol > col || fpIsDash(text, nextContent) {
-			return nil, false
-		}
-		p.pos = nextContent
-	}
-	return out, true
-}
-
-func (p *fastProjector) parseBlockKey() (string, bool) {
-	if !p.visit() {
-		return "", false
-	}
-	text, n, start := p.text, p.n, p.pos
-	if start >= n {
-		return "", false
-	}
-	switch text[start] {
-	case '"':
-		end, ok := fpScanDoubleQuoted(text, start)
-		if !ok {
-			return "", false
-		}
-		p.pos = end
-		return fpDecodeDoubleQuoted(text, start, end)
-	case '\'':
-		end, ok := fpScanSingleQuoted(text, start)
-		if !ok {
-			return "", false
-		}
-		p.pos = end
-		return fpDecodeSingleQuoted(text, start, end), true
-	case '{', '[', '}', ']', '?', '!', '&', '*', '|', '>', '@', '`', '%', '#', ',', '-', ':':
-		return "", false
-	}
-	i := start
-	for i < n {
-		f := fpClass[text[i]]
-		if f&fpBlockKeyMask == 0 {
-			i++
-			continue
-		}
-		if f&fpColon != 0 {
-			if i+1 == n || fpSpaceOrBreak(text[i+1]) {
-				end := i
-				for end > start && text[end-1] == ' ' {
-					end--
-				}
-				if end == start {
-					return "", false
-				}
-				p.pos = i
-				return resolvePlainKey(text[start:end])
-			}
-			i++
-			continue
-		}
-		if f&fpHash != 0 {
-			if i > start && text[i-1] == ' ' {
-				return "", false
-			}
-			i++
-			continue
-		}
-		if f&fpBad != 0 && !fpIsBadSlow(text, i) {
-			i++
-			continue
-		}
-		return "", false
-	}
-	return "", false
-}
-
-func (p *fastProjector) parseIndentedBlock(col, parentCol int, allowSameIndentSeq bool, depth int) (any, bool) {
-	text := p.text
-	if fpIsDash(text, p.pos) {
-		if col > parentCol || (allowSameIndentSeq && col == parentCol) {
-			return p.parseBlockSeq(col, depth+1)
-		}
-		return nil, false
-	}
-	if col <= parentCol {
-		return nil, false
-	}
-	c := text[p.pos]
-	if c == '{' {
-		v, ok := p.parseFlowMap(depth + 1)
-		if !ok || !p.consumeRestOfLine() {
-			return nil, false
-		}
-		return v, true
-	}
-	if c == '[' {
-		v, ok := p.parseFlowSeq(depth + 1)
-		if !ok || !p.consumeRestOfLine() {
-			return nil, false
-		}
-		return v, true
-	}
-	if c == '|' || c == '>' || c == '&' || c == '*' || c == '!' || c == '?' || c == '@' || c == '`' || c == '%' {
-		return nil, false
-	}
-	if p.looksLikeMap(p.pos) {
-		return p.parseBlockMap(col, depth+1)
-	}
-	return p.parseInlineVal(parentCol, depth)
-}
-
-func (p *fastProjector) parseInlineVal(parentCol int, depth int) (any, bool) {
-	text, n := p.text, p.n
-	if p.pos >= n {
-		return nil, false
-	}
-	switch text[p.pos] {
-	case '{':
-		v, ok := p.parseFlowMap(depth + 1)
-		if !ok || !p.consumeRestOfLine() {
-			return nil, false
-		}
-		return v, true
-	case '[':
-		v, ok := p.parseFlowSeq(depth + 1)
-		if !ok || !p.consumeRestOfLine() {
-			return nil, false
-		}
-		return v, true
-	case '"':
-		if !p.visit() {
-			return nil, false
-		}
-		end, ok := fpScanDoubleQuoted(text, p.pos)
-		if !ok {
-			return nil, false
-		}
-		s, ok := fpDecodeDoubleQuoted(text, p.pos, end)
-		if !ok {
-			return nil, false
-		}
-		p.pos = end
-		if !p.consumeRestOfLine() {
-			return nil, false
-		}
-		return s, true
-	case '\'':
-		if !p.visit() {
-			return nil, false
-		}
-		end, ok := fpScanSingleQuoted(text, p.pos)
-		if !ok {
-			return nil, false
-		}
-		s := fpDecodeSingleQuoted(text, p.pos, end)
-		p.pos = end
-		if !p.consumeRestOfLine() {
-			return nil, false
-		}
-		return s, true
-	case '|', '>', '*', '&', '!', '?', '@', '`', '%', ',', '}', ']', '#':
-		return nil, false
-	case '-', ':':
-		if p.pos+1 == n || fpSpaceOrBreak(text[p.pos+1]) {
-			return nil, false
-		}
-	}
-
-	if !p.visit() {
-		return nil, false
-	}
-	start := p.pos
-	i := start
-	for i < n {
-		f := fpClass[text[i]]
-		if f&fpBlockValMask == 0 {
-			i++
-			continue
-		}
-		if f&fpEOL != 0 {
-			break
-		}
-		if f&fpTab != 0 {
-			return nil, false
-		}
-		if f&fpHash != 0 {
-			if i > start && text[i-1] == ' ' {
-				break
-			}
-			i++
-			continue
-		}
-		if f&fpColon != 0 {
-			if i+1 == n || fpSpaceOrBreak(text[i+1]) {
-				return nil, false
-			}
-			i++
-			continue
-		}
-		if fpIsBadSlow(text, i) {
-			return nil, false
-		}
-		i++
-	}
-	end := i
-	for end > start && text[end-1] == ' ' {
-		end--
-	}
-	if end == start {
-		return nil, false
-	}
-	val, ok := resolveYAML11Plain(text[start:end])
-	if !ok {
-		return nil, false
-	}
-	p.pos = i
-	if !p.consumeRestOfLine() {
-		return nil, false
-	}
-	return val, true
-}
-
-func (p *fastProjector) parseBlockSeq(col int, depth int) ([]any, bool) {
-	if depth > fastProjMaxDepth || !p.visit() {
-		return nil, false
-	}
-	out := make([]any, 0, 4)
-	text, n := p.text, p.n
-
-	for {
-		if !fpIsDash(text, p.pos) {
-			return nil, false
-		}
-		p.pos++
-		spaces := 0
-		for p.pos < n && text[p.pos] == ' ' {
-			p.pos++
-			spaces++
-		}
-
-		var elem any
-		var ok bool
-		if p.pos >= n || text[p.pos] == '\n' || text[p.pos] == '\r' || text[p.pos] == '#' {
-			if !p.consumeRestOfLine() {
-				return nil, false
-			}
-			saved := p.pos
-			_, nextContent, nextCol, nextEOF, nextMark, ok2 := p.skipTrivia()
-			if !ok2 {
-				return nil, false
-			}
-			if !nextEOF && !nextMark && nextCol > col {
-				p.pos = nextContent
-				elem, ok = p.parseIndentedBlock(nextCol, col, false, depth)
-				if !ok {
-					return nil, false
-				}
-			} else {
-				p.pos = saved
-				if !p.visit() {
-					return nil, false
-				}
-				elem = nil
-			}
-		} else {
-			if text[p.pos] == '\t' {
-				return nil, false
-			}
-			itemCol := col + 1 + spaces
-			if fpIsDash(text, p.pos) {
-				elem, ok = p.parseBlockSeq(itemCol, depth+1)
-			} else if p.looksLikeMap(p.pos) {
-				elem, ok = p.parseBlockMap(itemCol, depth+1)
-			} else {
-				elem, ok = p.parseInlineVal(col, depth)
-			}
-			if !ok {
-				return nil, false
-			}
-		}
-		out = append(out, elem)
-
-		// Fast path: next line starts with exact col spaces + "- ".
-		if p.pos+col+1 < n {
-			sameDash := true
-			for k := range col {
-				if text[p.pos+k] != ' ' {
-					sameDash = false
-					break
-				}
-			}
-			if sameDash && fpIsDash(text, p.pos+col) && !(col == 0 && fpIsMarker(text, p.pos, '-')) {
-				p.pos += col
-				continue
-			}
-		}
-		saved := p.pos
-		_, nextContent, nextCol, nextEOF, nextMark, ok2 := p.skipTrivia()
-		if !ok2 {
-			return nil, false
-		}
-		if nextEOF || nextMark || nextCol < col {
-			p.pos = saved
-			break
-		}
-		if nextCol > col {
-			return nil, false
-		}
-		if !fpIsDash(text, nextContent) {
-			p.pos = saved
-			break
-		}
-		p.pos = nextContent
-	}
-	return out, true
-}
-
-func (p *fastProjector) skipFlowSpace() bool {
-	text, n := p.text, p.n
-	for p.pos < n {
-		c := text[p.pos]
-		if c == ' ' {
-			p.pos++
-			continue
-		}
-		if c == '\n' {
-			p.pos++
-			if fpIsMarker(text, p.pos, '-') || fpIsMarker(text, p.pos, '.') {
-				return false
-			}
-			continue
-		}
-		if c == '\r' {
-			if p.pos+1 < n && text[p.pos+1] == '\n' {
-				p.pos += 2
-				if fpIsMarker(text, p.pos, '-') || fpIsMarker(text, p.pos, '.') {
-					return false
-				}
-				continue
-			}
-			return false
-		}
-		if c == '#' {
-			if p.pos > 0 && text[p.pos-1] != ' ' && text[p.pos-1] != '\n' {
-				return false
-			}
-			for p.pos < n {
-				if f := fpClass[text[p.pos]]; f&fpCommentMask != 0 {
-					if f&fpEOL != 0 {
-						break
-					}
-					if fpIsBadSlow(text, p.pos) {
-						return false
-					}
-				}
-				p.pos++
-			}
-			continue
-		}
-		if c == '\t' {
-			return false
-		}
-		break
-	}
-	return true
-}
-
-func (p *fastProjector) parseFlowSeq(depth int) ([]any, bool) {
-	if depth > fastProjMaxDepth || !p.visit() {
-		return nil, false
-	}
-	text, n := p.text, p.n
-	p.pos++ // '['
-	if !p.skipFlowSpace() {
-		return nil, false
-	}
-	if p.pos < n && text[p.pos] == ']' {
-		p.pos++
-		return []any{}, true
-	}
-	out := make([]any, 0, 4)
-	for {
-		elem, ok := p.parseFlowVal(depth)
-		if !ok {
-			return nil, false
-		}
-		out = append(out, elem)
-		if !p.skipFlowSpace() || p.pos >= n {
-			return nil, false
-		}
-		if text[p.pos] == ',' {
-			p.pos++
-			if !p.skipFlowSpace() || p.pos >= n {
-				return nil, false
-			}
-			if text[p.pos] == ']' {
-				p.pos++
-				break
-			}
-			continue
-		}
-		if text[p.pos] == ']' {
-			p.pos++
-			break
-		}
-		return nil, false
-	}
-	return out, true
-}
-
-func (p *fastProjector) parseFlowMap(depth int) (map[string]any, bool) {
-	if depth > fastProjMaxDepth || !p.visit() {
-		return nil, false
-	}
-	text, n := p.text, p.n
-	p.pos++ // '{'
-	if !p.skipFlowSpace() {
-		return nil, false
-	}
-	if p.pos < n && text[p.pos] == '}' {
-		p.pos++
-		return map[string]any{}, true
-	}
-	out := make(map[string]any, 6)
-	for {
-		key, quoted, ok := p.parseFlowKey()
-		if !ok {
-			return nil, false
-		}
-		if _, dup := out[key]; dup {
-			return nil, false
-		}
-		if !p.skipFlowSpace() || p.pos >= n || text[p.pos] != ':' {
-			return nil, false
-		}
-		p.pos++
-		if !quoted && p.pos < n && !fpSpaceOrBreak(text[p.pos]) {
-			return nil, false
-		}
-		if !p.skipFlowSpace() || p.pos >= n {
-			return nil, false
-		}
-		var val any
-		if text[p.pos] == ',' || text[p.pos] == '}' {
-			if !p.visit() {
-				return nil, false
-			}
-			val = nil
-		} else {
-			val, ok = p.parseFlowVal(depth)
-			if !ok {
-				return nil, false
-			}
-		}
-		out[key] = val
-		if !p.skipFlowSpace() || p.pos >= n {
-			return nil, false
-		}
-		if text[p.pos] == ',' {
-			p.pos++
-			if !p.skipFlowSpace() || p.pos >= n {
-				return nil, false
-			}
-			if text[p.pos] == '}' {
-				p.pos++
-				break
-			}
-			continue
-		}
-		if text[p.pos] == '}' {
-			p.pos++
-			break
-		}
-		return nil, false
-	}
-	return out, true
-}
-
-func (p *fastProjector) parseFlowKey() (string, bool, bool) {
-	if !p.visit() {
-		return "", false, false
-	}
-	text, n, start := p.text, p.n, p.pos
-	if start >= n {
-		return "", false, false
-	}
-	switch text[start] {
-	case '"':
-		end, ok := fpScanDoubleQuoted(text, start)
-		if !ok {
-			return "", false, false
-		}
-		s, ok := fpDecodeDoubleQuoted(text, start, end)
-		if !ok {
-			return "", false, false
-		}
-		p.pos = end
-		return s, true, true
-	case '\'':
-		end, ok := fpScanSingleQuoted(text, start)
-		if !ok {
-			return "", false, false
-		}
-		p.pos = end
-		return fpDecodeSingleQuoted(text, start, end), true, true
-	case '{', '[', '}', ']', ',', '?', '!', '&', '*', '|', '>', '@', '`', '%', '#':
-		return "", false, false
-	case '-', ':':
-		if start+1 == n || fpFlowColonFollow(text[start+1]) || text[start+1] == '[' || text[start+1] == '{' {
-			return "", false, false
-		}
-	}
-	i := start
-	for i < n {
-		f := fpClass[text[i]]
-		if f&fpFlowKeyMask == 0 {
-			i++
-			continue
-		}
-		if f&fpColon != 0 {
-			if i+1 == n || fpSpaceOrBreak(text[i+1]) {
-				break
-			}
-			if fpFlowColonFollow(text[i+1]) {
-				return "", false, false
-			}
-			i++
-			continue
-		}
-		if f&fpHash != 0 {
-			if i > start && text[i-1] == ' ' {
-				return "", false, false
-			}
-			i++
-			continue
-		}
-		if f&fpBad != 0 && !fpIsBadSlow(text, i) {
-			i++
-			continue
-		}
-		return "", false, false
-	}
-	end := i
-	for end > start && text[end-1] == ' ' {
-		end--
-	}
-	if end == start {
-		return "", false, false
-	}
-	p.pos = i
-	k, ok := resolvePlainKey(text[start:end])
-	return k, false, ok
-}
-
-func (p *fastProjector) parseFlowVal(depth int) (any, bool) {
-	text, n := p.text, p.n
-	if p.pos >= n {
-		return nil, false
-	}
-	switch text[p.pos] {
-	case '{':
-		return p.parseFlowMap(depth + 1)
-	case '[':
-		return p.parseFlowSeq(depth + 1)
-	case '"':
-		if !p.visit() {
-			return nil, false
-		}
-		end, ok := fpScanDoubleQuoted(text, p.pos)
-		if !ok {
-			return nil, false
-		}
-		s, ok := fpDecodeDoubleQuoted(text, p.pos, end)
-		if !ok {
-			return nil, false
-		}
-		p.pos = end
-		return s, true
-	case '\'':
-		if !p.visit() {
-			return nil, false
-		}
-		end, ok := fpScanSingleQuoted(text, p.pos)
-		if !ok {
-			return nil, false
-		}
-		s := fpDecodeSingleQuoted(text, p.pos, end)
-		p.pos = end
-		return s, true
-	case '}', ']', ',', '?', '!', '&', '*', '|', '>', '@', '`', '%', '#':
-		return nil, false
-	case '-', ':':
-		if p.pos+1 == n || fpFlowColonFollow(text[p.pos+1]) || text[p.pos+1] == '[' || text[p.pos+1] == '{' {
-			return nil, false
-		}
-	}
-	if !p.visit() {
-		return nil, false
-	}
-	start := p.pos
-	i := start
-	for i < n {
-		f := fpClass[text[i]]
-		if f&fpFlowValMask == 0 {
-			i++
-			continue
-		}
-		b := text[i]
-		if b == ',' || b == ']' || b == '}' || f&fpEOL != 0 {
-			break
-		}
-		if f&fpTab != 0 || b == '[' || b == '{' {
-			return nil, false
-		}
-		if f&fpHash != 0 {
-			if i > start && text[i-1] == ' ' {
-				break
-			}
-			i++
-			continue
-		}
-		if f&fpColon != 0 {
-			if i+1 == n || fpFlowColonFollow(text[i+1]) {
-				return nil, false
-			}
-			i++
-			continue
-		}
-		if fpIsBadSlow(text, i) {
-			return nil, false
-		}
-		i++
-	}
-	end := i
-	for end > start && text[end-1] == ' ' {
-		end--
-	}
-	if end == start {
-		return nil, false
-	}
-	p.pos = i
-	if p.pos < n && (text[p.pos] == '\n' || text[p.pos] == '\r') {
-		saved := p.pos
-		if !p.skipFlowSpace() {
-			return nil, false
-		}
-		if p.pos >= n || (text[p.pos] != ',' && text[p.pos] != ']' && text[p.pos] != '}') {
-			return nil, false
-		}
-		p.pos = saved
-	}
-	return resolveYAML11Plain(text[start:end])
 }

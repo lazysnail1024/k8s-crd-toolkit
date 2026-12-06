@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/lazysnail1024/k8s-crd-toolkit/schemavalidate"
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -27,17 +28,31 @@ type (
 		remaining, depth int
 		err              error
 		compatCache      map[compatKey]bool
+		finiteCache      map[*jsonschema.Schema]bool
+		checkCache       map[compatKey]bool
+		typesCache       map[compatKey]typeCacheEntry
+		valMemo          *schemavalidate.Memo
+		shapeScratch     []shapeGroup
+	}
+	typeCacheEntry struct {
+		mask uint8
+		ok   bool
 	}
 )
 
 var (
-	ErrBudget        = errors.New("schemaquery: query budget exhausted")
-	ErrUnsupported   = errors.New("schemaquery: unsupported path-dependent schema")
-	typeNames        = [...]string{"array", "boolean", "integer", "null", "number", "object", "string"}
-	typeBits         = [...]uint8{1 << 0, 1 << 1, 1 << 2, 1 << 3, 1<<4 | 1<<2, 1 << 5, 1 << 6}
-	jsTypeBit        [7]int
-	typeMaskStrings  [128]string
-	allTypes         uint8 = (1 << 7) - 1
+	ErrBudget       = errors.New("schemaquery: query budget exhausted")
+	ErrUnsupported  = errors.New("schemaquery: unsupported path-dependent schema")
+	typeNames       = [...]string{"array", "boolean", "integer", "null", "number", "object", "string"}
+	typeBits        = [...]uint8{1 << 0, 1 << 1, 1 << 2, 1 << 3, 1<<4 | 1<<2, 1 << 5, 1 << 6}
+	jsTypeBit       [7]int
+	typeMaskStrings [128]string
+	smallInts       [256]string
+	allTypes        uint8 = (1 << 7) - 1
+	boolTrueVal           = true
+	boolFalseVal          = false
+	boolSchemaTrue        = &jsonschema.Schema{Bool: &boolTrueVal}
+	boolSchemaFalse       = &jsonschema.Schema{Bool: &boolFalseVal}
 )
 
 func init() {
@@ -64,6 +79,16 @@ func init() {
 		}
 		typeMaskStrings[mask] = strings.Join(names, " | ")
 	}
+	for i := range smallInts {
+		smallInts[i] = strconv.Itoa(i)
+	}
+}
+
+func smallItoa(i int) string {
+	if i >= 0 && i < len(smallInts) {
+		return smallInts[i]
+	}
+	return strconv.Itoa(i)
 }
 
 func newWalk(ctx context.Context, lim Limits) walk {
@@ -74,6 +99,15 @@ func newWalk(ctx context.Context, lim Limits) walk {
 		lim.Depth = 256
 	}
 	return walk{ctx: ctx, remaining: lim.Work, depth: lim.Depth}
+}
+
+func (w *walk) enableCaches() {
+	if w.compatCache == nil {
+		w.compatCache = make(map[compatKey]bool, 16)
+	}
+	if w.finiteCache == nil {
+		w.finiteCache = make(map[*jsonschema.Schema]bool, 32)
+	}
 }
 
 func (w *walk) finish() error {
@@ -99,6 +133,10 @@ func (w *walk) visit(depth int) bool {
 	return true
 }
 
+func isUnsupportedNode(s *jsonschema.Schema, rejectNot bool) bool {
+	return (rejectNot && s.Not != nil) || s.DynamicRef != nil || s.RecursiveRef != nil || s.If != nil || s.Then != nil || s.Else != nil || len(s.PatternProperties) > 0 || len(s.Dependencies) > 0 || len(s.DependentSchemas) > 0 || s.PropertyNames != nil || s.UnevaluatedProperties != nil || s.UnevaluatedItems != nil
+}
+
 func (w *walk) inspect(s *jsonschema.Schema, depth int, rejectNot bool) bool {
 	if s == nil {
 		return false
@@ -106,7 +144,7 @@ func (w *walk) inspect(s *jsonschema.Schema, depth int, rejectNot bool) bool {
 	if !w.visit(depth) {
 		return false
 	}
-	if (rejectNot && s.Not != nil) || s.DynamicRef != nil || s.RecursiveRef != nil || s.If != nil || s.Then != nil || s.Else != nil || len(s.PatternProperties) > 0 || len(s.Dependencies) > 0 || len(s.DependentSchemas) > 0 || s.PropertyNames != nil || s.UnevaluatedProperties != nil || s.UnevaluatedItems != nil {
+	if isUnsupportedNode(s, rejectNot) {
 		w.err = ErrUnsupported
 		return false
 	}
@@ -129,7 +167,8 @@ func Lookup(ctx context.Context, root *jsonschema.Schema, path []string, value a
 	w := newWalk(ctx, limits)
 	var ns []*jsonschema.Schema
 	amb := false
-	w.nodes(root, path, value, 0, &ns, &amb)
+	var seen map[compatKey]bool
+	w.nodes(root, path, value, 0, &ns, &amb, &seen)
 	if err := w.finish(); err != nil {
 		return Result{}, err
 	}
@@ -158,12 +197,12 @@ func Values(ctx context.Context, root *jsonschema.Schema, path []string, value a
 	w := newWalk(ctx, limits)
 	var nodes []*jsonschema.Schema
 	amb := false
-	w.nodes(root, path, value, 0, &nodes, &amb)
+	var seen map[compatKey]bool
+	w.nodes(root, path, value, 0, &nodes, &amb, &seen)
 	if err := w.finish(); err != nil {
 		return nil, err
 	}
 
-	// Fast path when all enum/const candidates are simple ASCII strings (common in K8s CRDs).
 	allSimpleStr := true
 	totalCands := 0
 	for _, s := range nodes {
@@ -219,10 +258,13 @@ func Values(ctx context.Context, root *jsonschema.Schema, path []string, value a
 		slices.Sort(strs)
 		strs = slices.Compact(strs)
 		if len(strs) > 1 && len(path) > 0 {
-			w.compatCache = make(map[compatKey]bool, 8)
+			w.enableCaches()
 		}
 		out := make([]any, 0, len(strs))
 		for _, name := range strs {
+			if w.checkCache != nil {
+				clear(w.checkCache)
+			}
 			if w.checkPath(root, path, value, name, true, 0) {
 				out = append(out, name)
 			}
@@ -269,10 +311,13 @@ func Values(ctx context.Context, root *jsonschema.Schema, path []string, value a
 	}
 	slices.SortFunc(ordered, func(a, b candEntry) int { return strings.Compare(a.key, b.key) })
 	if len(ordered) > 1 && len(path) > 0 {
-		w.compatCache = make(map[compatKey]bool, 8)
+		w.enableCaches()
 	}
 	out := make([]any, 0, len(ordered))
 	for _, entry := range ordered {
+		if w.checkCache != nil {
+			clear(w.checkCache)
+		}
 		if w.checkPath(root, path, value, entry.val, true, 0) {
 			out = append(out, entry.val)
 		}
@@ -307,15 +352,54 @@ func Type(ctx context.Context, root *jsonschema.Schema, path []string, value any
 	return typeMaskStrings[mask], nil
 }
 
+type shapeGroup struct {
+	node *jsonschema.Schema
+	mask uint64
+}
+
 func SelectShapes(ctx context.Context, branches []*jsonschema.Schema, value any, active []string, limits Limits) ([]*jsonschema.Schema, error) {
 	w := newWalk(ctx, limits)
 	out := make([]*jsonschema.Schema, 0, len(branches))
-	for _, b := range branches {
-		if w.shape(b, value, active, 0) {
-			out = append(out, b)
+	if len(branches) <= 1 {
+		for _, b := range branches {
+			if w.shape(b, value, active, 0) {
+				out = append(out, b)
+			}
+			if w.err != nil {
+				return nil, w.finish()
+			}
 		}
+		if err := w.finish(); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+
+	// Process branches in batches of up to 64 using uint64 bitmask pointer
+	// grouping so shared $defs subtrees are traversed once across all branches.
+	var scratchInit [64]shapeGroup
+	w.shapeScratch = scratchInit[:0]
+	for base := 0; base < len(branches); base += 64 {
+		end := min(base+64, len(branches))
+		batch := branches[base:end]
+		mark := len(w.shapeScratch)
+		for i, b := range batch {
+			if b != nil {
+				w.appendShapeGroup(mark, b, uint64(1)<<i)
+			}
+		}
+		if len(w.shapeScratch) == mark {
+			continue
+		}
+		alive := w.shapeGrouped(mark, len(w.shapeScratch), value, active, 0)
+		w.shapeScratch = w.shapeScratch[:mark]
 		if w.err != nil {
 			return nil, w.finish()
+		}
+		for i, b := range batch {
+			if alive&(uint64(1)<<i) != 0 {
+				out = append(out, b)
+			}
 		}
 	}
 	if err := w.finish(); err != nil {
@@ -324,16 +408,16 @@ func SelectShapes(ctx context.Context, branches []*jsonschema.Schema, value any,
 	return out, nil
 }
 
-func child(s *jsonschema.Schema, name string, value any) *jsonschema.Schema {
-	if _, ok := value.([]any); !ok {
-		if c := s.Properties[name]; c != nil {
-			return c
-		}
-		c, _ := s.AdditionalProperties.(*jsonschema.Schema)
+func childObj(s *jsonschema.Schema, name string) *jsonschema.Schema {
+	if c := s.Properties[name]; c != nil {
 		return c
 	}
-	i, err := strconv.Atoi(name)
-	if err != nil || i < 0 {
+	c, _ := s.AdditionalProperties.(*jsonschema.Schema)
+	return c
+}
+
+func childArr(s *jsonschema.Schema, i int) *jsonschema.Schema {
+	if i < 0 {
 		return nil
 	}
 	if i < len(s.PrefixItems) {
@@ -353,10 +437,24 @@ func child(s *jsonschema.Schema, name string, value any) *jsonschema.Schema {
 			return add
 		}
 		if add, ok := s.AdditionalItems.(bool); ok {
-			return &jsonschema.Schema{Bool: &add}
+			if add {
+				return boolSchemaTrue
+			}
+			return boolSchemaFalse
 		}
 	}
 	return nil
+}
+
+func child(s *jsonschema.Schema, name string, value any) *jsonschema.Schema {
+	if _, ok := value.([]any); !ok {
+		return childObj(s, name)
+	}
+	i, err := strconv.Atoi(name)
+	if err != nil || i < 0 {
+		return nil
+	}
+	return childArr(s, i)
 }
 
 func closedAddl(s *jsonschema.Schema) bool { a, ok := s.AdditionalProperties.(bool); return ok && !a }
@@ -418,11 +516,28 @@ func fastRejectFiniteString(s *jsonschema.Schema, v any) bool {
 }
 
 func (w *walk) validatesSibling(s *jsonschema.Schema, value any) bool {
-	if fastRejectFiniteString(s, value) {
-		w.visit(0)
+	if !w.visit(0) {
 		return false
 	}
-	return w.validates(s, value)
+	if fastRejectFiniteString(s, value) {
+		return false
+	}
+	var memo *schemavalidate.Memo
+	if w.compatCache != nil {
+		switch value.(type) {
+		case map[string]any, []any:
+			if w.valMemo == nil {
+				w.valMemo = schemavalidate.NewMemo()
+			}
+			memo = w.valMemo
+		}
+	}
+	valid := schemavalidate.ValidMemo(s, value, memo)
+	if err := w.ctx.Err(); err != nil {
+		w.err = err
+		return false
+	}
+	return valid
 }
 
 func (w *walk) compatibleUncached(s *jsonschema.Schema, path []string, value any, depth int) bool {
@@ -454,6 +569,9 @@ func (w *walk) compatibleUncached(s *jsonschema.Schema, path []string, value any
 		}
 	}
 	if len(s.AnyOf) > 0 {
+		if len(s.AnyOf) > 2 {
+			w.enableCaches()
+		}
 		matched := false
 		for _, c := range s.AnyOf {
 			if w.compatible(c, path, value, depth+1) {
@@ -469,6 +587,9 @@ func (w *walk) compatibleUncached(s *jsonschema.Schema, path []string, value any
 		}
 	}
 	if len(s.OneOf) > 0 {
+		if len(s.OneOf) > 2 {
+			w.enableCaches()
+		}
 		matched := false
 		for _, c := range s.OneOf {
 			if w.compatible(c, path, value, depth+1) {
@@ -490,59 +611,83 @@ func (w *walk) finite(s *jsonschema.Schema, depth int) bool {
 	if s == nil {
 		return false
 	}
+	if w.finiteCache != nil {
+		if res, ok := w.finiteCache[s]; ok {
+			return res
+		}
+	}
 	if !w.visit(depth) {
 		return false
 	}
+	res := false
 	if s.Const != nil || s.Enum != nil || w.finite(s.Ref, depth+1) {
-		return w.err == nil
+		res = w.err == nil
+	} else {
+		for _, c := range s.AllOf {
+			if w.finite(c, depth+1) {
+				res = w.err == nil
+				break
+			}
+			if w.err != nil {
+				return false
+			}
+		}
+		if !res {
+			for _, c := range s.AnyOf {
+				if w.finite(c, depth+1) {
+					res = w.err == nil
+					break
+				}
+				if w.err != nil {
+					return false
+				}
+			}
+		}
+		if !res {
+			for _, c := range s.OneOf {
+				if w.finite(c, depth+1) {
+					res = w.err == nil
+					break
+				}
+				if w.err != nil {
+					return false
+				}
+			}
+		}
 	}
-	for _, c := range s.AllOf {
-		if w.finite(c, depth+1) {
-			return w.err == nil
-		}
-		if w.err != nil {
-			return false
-		}
+	if w.err == nil && w.finiteCache != nil {
+		w.finiteCache[s] = res
 	}
-	for _, c := range s.AnyOf {
-		if w.finite(c, depth+1) {
-			return w.err == nil
-		}
-		if w.err != nil {
-			return false
-		}
-	}
-	for _, c := range s.OneOf {
-		if w.finite(c, depth+1) {
-			return w.err == nil
-		}
-		if w.err != nil {
-			return false
-		}
-	}
-	return false
+	return res
 }
 
-func (w *walk) nodes(s *jsonschema.Schema, path []string, value any, depth int, out *[]*jsonschema.Schema, amb *bool) {
+func (w *walk) nodes(s *jsonschema.Schema, path []string, value any, depth int, out *[]*jsonschema.Schema, amb *bool, seen *map[compatKey]bool) {
 	if !w.inspect(s, depth, true) {
 		return
+	}
+	if *seen != nil {
+		k := compatKey{s, len(path)}
+		if (*seen)[k] {
+			return
+		}
+		(*seen)[k] = true
 	}
 	if len(path) == 0 {
 		*out = append(*out, s)
 	} else if c := child(s, path[0], value); c != nil {
-		w.nodes(c, path[1:], member(value, path[0]), depth+1, out, amb)
+		w.nodes(c, path[1:], member(value, path[0]), depth+1, out, amb, seen)
 		if w.err != nil {
 			return
 		}
 	}
 	if s.Ref != nil {
-		w.nodes(s.Ref, path, value, depth+1, out, amb)
+		w.nodes(s.Ref, path, value, depth+1, out, amb, seen)
 		if w.err != nil {
 			return
 		}
 	}
 	for _, c := range s.AllOf {
-		w.nodes(c, path, value, depth+1, out, amb)
+		w.nodes(c, path, value, depth+1, out, amb, seen)
 		if w.err != nil {
 			return
 		}
@@ -554,6 +699,12 @@ func (w *walk) nodes(s *jsonschema.Schema, path []string, value any, depth int, 
 		}
 		if len(branches) == 0 {
 			continue
+		}
+		if len(branches) > 2 {
+			w.enableCaches()
+			if *seen == nil {
+				*seen = make(map[compatKey]bool, 16)
+			}
 		}
 		var stackBuf [8]*jsonschema.Schema
 		poss := stackBuf[:0]
@@ -569,7 +720,7 @@ func (w *walk) nodes(s *jsonschema.Schema, path []string, value any, depth int, 
 			*amb = true
 		}
 		for _, c := range poss {
-			w.nodes(c, path, value, depth+1, out, amb)
+			w.nodes(c, path, value, depth+1, out, amb, seen)
 			if w.err != nil {
 				return
 			}
@@ -581,6 +732,19 @@ func (w *walk) checkPath(s *jsonschema.Schema, path []string, value, cand any, h
 	if !w.inspect(s, depth, true) {
 		return false
 	}
+	if w.checkCache != nil {
+		if res, ok := w.checkCache[compatKey{s, len(path)}]; ok {
+			return res
+		}
+	}
+	res := w.checkPathUncached(s, path, value, cand, hasCand, depth)
+	if w.err == nil && w.checkCache != nil {
+		w.checkCache[compatKey{s, len(path)}] = res
+	}
+	return res
+}
+
+func (w *walk) checkPathUncached(s *jsonschema.Schema, path []string, value, cand any, hasCand bool, depth int) bool {
 	if hasCand {
 		if len(path) == 0 {
 			return w.validates(s, cand)
@@ -609,8 +773,20 @@ func (w *walk) checkPath(s *jsonschema.Schema, path []string, value, cand any, h
 		}
 	}
 	if len(s.AnyOf) > 0 {
+		if len(s.AnyOf) > 2 {
+			w.enableCaches()
+			if w.checkCache == nil {
+				w.checkCache = make(map[compatKey]bool, 16)
+			}
+		}
 		matched := false
+		var seenAny [8]*jsonschema.Schema
+		seenSlice := seenAny[:0]
 		for _, c := range s.AnyOf {
+			if slices.Contains(seenSlice, c) {
+				continue
+			}
+			seenSlice = append(seenSlice, c)
 			ok := false
 			if hasCand {
 				ok = w.checkPath(c, path, value, cand, hasCand, depth+1)
@@ -630,16 +806,34 @@ func (w *walk) checkPath(s *jsonschema.Schema, path []string, value, cand any, h
 		}
 	}
 	if len(s.OneOf) > 0 {
-		matches := 0
-		for _, c := range s.OneOf {
-			ok := false
-			if hasCand {
-				ok = w.checkPath(c, path, value, cand, hasCand, depth+1)
-			} else {
-				ok = w.compatible(c, path, value, depth+1) && w.checkPath(c, path, value, cand, hasCand, depth+1)
+		if len(s.OneOf) > 2 {
+			w.enableCaches()
+			if w.checkCache == nil {
+				w.checkCache = make(map[compatKey]bool, 16)
 			}
-			if w.err != nil {
-				return false
+		}
+		matches := 0
+		var branchRes map[*jsonschema.Schema]bool
+		if len(s.OneOf) > 2 {
+			branchRes = make(map[*jsonschema.Schema]bool, len(s.OneOf))
+		}
+		for _, c := range s.OneOf {
+			ok, cached := false, false
+			if branchRes != nil {
+				ok, cached = branchRes[c]
+			}
+			if !cached {
+				if hasCand {
+					ok = w.checkPath(c, path, value, cand, hasCand, depth+1)
+				} else {
+					ok = w.compatible(c, path, value, depth+1) && w.checkPath(c, path, value, cand, hasCand, depth+1)
+				}
+				if w.err != nil {
+					return false
+				}
+				if branchRes != nil {
+					branchRes[c] = ok
+				}
 			}
 			if ok {
 				matches++
@@ -670,6 +864,19 @@ func (w *walk) types(s *jsonschema.Schema, path []string, value any, depth int) 
 	if !w.inspect(s, depth, true) {
 		return 0, false
 	}
+	if w.typesCache != nil {
+		if entry, ok := w.typesCache[compatKey{s, len(path)}]; ok {
+			return entry.mask, entry.ok
+		}
+	}
+	mask, ok := w.typesUncached(s, path, value, depth)
+	if w.err == nil && w.typesCache != nil {
+		w.typesCache[compatKey{s, len(path)}] = typeCacheEntry{mask: mask, ok: ok}
+	}
+	return mask, ok
+}
+
+func (w *walk) typesUncached(s *jsonschema.Schema, path []string, value any, depth int) (uint8, bool) {
 	if s.Bool != nil && !*s.Bool {
 		return 0, true
 	}
@@ -712,8 +919,20 @@ func (w *walk) types(s *jsonschema.Schema, path []string, value any, depth int) 
 		if len(branches) == 0 {
 			continue
 		}
+		if len(branches) > 2 {
+			w.enableCaches()
+			if w.typesCache == nil {
+				w.typesCache = make(map[compatKey]typeCacheEntry, 16)
+			}
+		}
 		var union uint8
+		var seenBuf [8]*jsonschema.Schema
+		seen := seenBuf[:0]
 		for _, c := range branches {
+			if slices.Contains(seen, c) {
+				continue
+			}
+			seen = append(seen, c)
 			if w.compatible(c, path, value, depth+1) {
 				if other, ok := w.types(c, path, value, depth+1); ok {
 					union |= other
@@ -734,50 +953,53 @@ func (w *walk) shape(s *jsonschema.Schema, value any, active []string, depth int
 	}
 	switch v := value.(type) {
 	case map[string]any:
-		for name, cv := range v {
-			if !w.visit(depth) {
-				return false
-			}
-			var ca []string
-			if len(active) > 0 && name == active[0] {
-				if len(active) == 1 {
-					continue
+		if len(s.Properties) > 0 || s.AdditionalProperties != nil {
+			for name, cv := range v {
+				if !w.visit(depth) {
+					return false
 				}
-				ca = active[1:]
-			}
-			if c := child(s, name, value); c != nil {
-				switch cv.(type) {
-				case map[string]any, []any:
-					if !w.shape(c, cv, ca, depth+1) {
-						return false
+				var ca []string
+				if len(active) > 0 && name == active[0] {
+					if len(active) == 1 {
+						continue
 					}
+					ca = active[1:]
 				}
-			} else if closedAddl(s) {
-				return false
+				if c := childObj(s, name); c != nil {
+					switch cv.(type) {
+					case map[string]any, []any:
+						if !w.shape(c, cv, ca, depth+1) {
+							return false
+						}
+					}
+				} else if closedAddl(s) {
+					return false
+				}
 			}
 		}
 	case []any:
-		for i, cv := range v {
-			if !w.visit(depth) {
-				return false
-			}
-			name := strconv.Itoa(i)
-			var ca []string
-			if len(active) > 0 && name == active[0] {
-				if len(active) == 1 {
-					continue
+		if len(s.PrefixItems) > 0 || s.Items2020 != nil || s.Items != nil || closedAddl(s) {
+			for i, cv := range v {
+				if !w.visit(depth) {
+					return false
 				}
-				ca = active[1:]
-			}
-			if c := child(s, name, value); c != nil {
-				switch cv.(type) {
-				case map[string]any, []any:
-					if !w.shape(c, cv, ca, depth+1) {
-						return false
+				var ca []string
+				if len(active) > 0 && smallItoa(i) == active[0] {
+					if len(active) == 1 {
+						continue
 					}
+					ca = active[1:]
 				}
-			} else if closedAddl(s) {
-				return false
+				if c := childArr(s, i); c != nil {
+					switch cv.(type) {
+					case map[string]any, []any:
+						if !w.shape(c, cv, ca, depth+1) {
+							return false
+						}
+					}
+				} else if closedAddl(s) {
+					return false
+				}
 			}
 		}
 	}
@@ -820,4 +1042,333 @@ func (w *walk) shape(s *jsonschema.Schema, value any, active []string, depth int
 		}
 	}
 	return w.err == nil
+}
+
+func (w *walk) appendShapeGroup(mark int, node *jsonschema.Schema, mask uint64) {
+	for i := mark; i < len(w.shapeScratch); i++ {
+		if w.shapeScratch[i].node == node {
+			w.shapeScratch[i].mask |= mask
+			return
+		}
+	}
+	w.shapeScratch = append(w.shapeScratch, shapeGroup{node: node, mask: mask})
+}
+
+// shapeGrouped evaluates up to 64 schema branches simultaneously in a single
+// pass over value, merging branches that share identical *jsonschema.Schema
+// pointers so shared $defs subtrees are visited once rather than N times.
+// Groups for this call live in w.shapeScratch[start:end] to avoid recursive
+// heap allocations.
+func (w *walk) shapeGrouped(start, end int, value any, active []string, depth int) uint64 {
+	if end-start == 1 {
+		g := w.shapeScratch[start]
+		if g.mask == 0 || g.node == nil {
+			return 0
+		}
+		if w.shape(g.node, value, active, depth) {
+			return g.mask
+		}
+		return 0
+	}
+
+	var alive uint64
+	for i := start; i < end; i++ {
+		g := w.shapeScratch[i]
+		if g.mask == 0 || g.node == nil {
+			continue
+		}
+		if !w.inspect(g.node, depth, false) {
+			return 0
+		}
+		alive |= g.mask
+	}
+	if alive == 0 {
+		return 0
+	}
+
+	switch v := value.(type) {
+	case map[string]any:
+		hasObj := false
+		for i := start; i < end; i++ {
+			g := w.shapeScratch[i]
+			if g.mask&alive != 0 && (len(g.node.Properties) > 0 || g.node.AdditionalProperties != nil) {
+				hasObj = true
+				break
+			}
+		}
+		if !hasObj {
+			break
+		}
+		for name, cv := range v {
+			if !w.visit(depth) {
+				return 0
+			}
+			var ca []string
+			if len(active) > 0 && name == active[0] {
+				if len(active) == 1 {
+					continue
+				}
+				ca = active[1:]
+			}
+			_, isObj := cv.(map[string]any)
+			_, isArr := cv.([]any)
+			recurse := isObj || isArr
+
+			mark := len(w.shapeScratch)
+			var covered uint64
+			for i := start; i < end; i++ {
+				g := w.shapeScratch[i]
+				m := g.mask & alive
+				if m == 0 {
+					continue
+				}
+				if c := childObj(g.node, name); c != nil {
+					if recurse {
+						w.appendShapeGroup(mark, c, m)
+						covered |= m
+					}
+				} else if closedAddl(g.node) {
+					alive &^= m
+				}
+			}
+			if alive == 0 {
+				w.shapeScratch = w.shapeScratch[:mark]
+				return 0
+			}
+			if len(w.shapeScratch) > mark {
+				survived := w.shapeGrouped(mark, len(w.shapeScratch), cv, ca, depth+1)
+				w.shapeScratch = w.shapeScratch[:mark]
+				if w.err != nil {
+					return 0
+				}
+				alive = (alive &^ covered) | (survived & covered)
+				if alive == 0 {
+					return 0
+				}
+			}
+		}
+
+	case []any:
+		// Fast path when every live group uses uniform Items2020 (common in K8s arrays).
+		hasArr := false
+		uniform := true
+		itemMark := len(w.shapeScratch)
+		for i := start; i < end; i++ {
+			g := w.shapeScratch[i]
+			m := g.mask & alive
+			if m == 0 {
+				continue
+			}
+			if len(g.node.PrefixItems) != 0 || g.node.Items != nil {
+				hasArr = true
+				uniform = false
+				break
+			}
+			if g.node.Items2020 != nil {
+				hasArr = true
+				w.appendShapeGroup(itemMark, g.node.Items2020, m)
+			} else if closedAddl(g.node) && len(v) > 0 {
+				hasArr = true
+				uniform = false
+				break
+			}
+		}
+		itemEnd := len(w.shapeScratch)
+		if !hasArr {
+			w.shapeScratch = w.shapeScratch[:itemMark]
+			break
+		}
+		if uniform {
+			for i, cv := range v {
+				if !w.visit(depth) {
+					w.shapeScratch = w.shapeScratch[:itemMark]
+					return 0
+				}
+				var ca []string
+				if len(active) > 0 && smallItoa(i) == active[0] {
+					if len(active) == 1 {
+						continue
+					}
+					ca = active[1:]
+				}
+				switch cv.(type) {
+				case map[string]any, []any:
+					if itemEnd == itemMark {
+						continue
+					}
+					liveMark := len(w.shapeScratch)
+					var covered uint64
+					for j := itemMark; j < itemEnd; j++ {
+						ig := w.shapeScratch[j]
+						if m := ig.mask & alive; m != 0 {
+							w.shapeScratch = append(w.shapeScratch, shapeGroup{node: ig.node, mask: m})
+							covered |= m
+						}
+					}
+					if len(w.shapeScratch) > liveMark {
+						survived := w.shapeGrouped(liveMark, len(w.shapeScratch), cv, ca, depth+1)
+						w.shapeScratch = w.shapeScratch[:liveMark]
+						if w.err != nil {
+							w.shapeScratch = w.shapeScratch[:itemMark]
+							return 0
+						}
+						alive = (alive &^ covered) | (survived & covered)
+						if alive == 0 {
+							w.shapeScratch = w.shapeScratch[:itemMark]
+							return 0
+						}
+					}
+				}
+			}
+			w.shapeScratch = w.shapeScratch[:itemMark]
+		} else {
+			w.shapeScratch = w.shapeScratch[:itemMark]
+			for i, cv := range v {
+				if !w.visit(depth) {
+					return 0
+				}
+				var ca []string
+				if len(active) > 0 && smallItoa(i) == active[0] {
+					if len(active) == 1 {
+						continue
+					}
+					ca = active[1:]
+				}
+				_, isObj := cv.(map[string]any)
+				_, isArr := cv.([]any)
+				recurse := isObj || isArr
+
+				mark := len(w.shapeScratch)
+				var covered uint64
+				for j := start; j < end; j++ {
+					g := w.shapeScratch[j]
+					m := g.mask & alive
+					if m == 0 {
+						continue
+					}
+					if c := childArr(g.node, i); c != nil {
+						if recurse {
+							w.appendShapeGroup(mark, c, m)
+							covered |= m
+						}
+					} else if closedAddl(g.node) {
+						alive &^= m
+					}
+				}
+				if alive == 0 {
+					w.shapeScratch = w.shapeScratch[:mark]
+					return 0
+				}
+				if len(w.shapeScratch) > mark {
+					survived := w.shapeGrouped(mark, len(w.shapeScratch), cv, ca, depth+1)
+					w.shapeScratch = w.shapeScratch[:mark]
+					if w.err != nil {
+						return 0
+					}
+					alive = (alive &^ covered) | (survived & covered)
+					if alive == 0 {
+						return 0
+					}
+				}
+			}
+		}
+	}
+
+	// Follow Ref merged by target pointer across surviving groups.
+	refMark := len(w.shapeScratch)
+	var refCovered uint64
+	for i := start; i < end; i++ {
+		g := w.shapeScratch[i]
+		if m := g.mask & alive; m != 0 && g.node.Ref != nil {
+			w.appendShapeGroup(refMark, g.node.Ref, m)
+			refCovered |= m
+		}
+	}
+	if len(w.shapeScratch) > refMark {
+		survived := w.shapeGrouped(refMark, len(w.shapeScratch), value, active, depth+1)
+		w.shapeScratch = w.shapeScratch[:refMark]
+		if w.err != nil {
+			return 0
+		}
+		alive = (alive &^ refCovered) | (survived & refCovered)
+		if alive == 0 {
+			return 0
+		}
+	}
+
+	// Follow AllOf position-by-position, merging identical pointers across groups.
+	for k := 0; ; k++ {
+		allMark := len(w.shapeScratch)
+		var allCovered uint64
+		for i := start; i < end; i++ {
+			g := w.shapeScratch[i]
+			if m := g.mask & alive; m != 0 && k < len(g.node.AllOf) {
+				w.appendShapeGroup(allMark, g.node.AllOf[k], m)
+				allCovered |= m
+			}
+		}
+		if len(w.shapeScratch) == allMark {
+			break
+		}
+		survived := w.shapeGrouped(allMark, len(w.shapeScratch), value, active, depth+1)
+		w.shapeScratch = w.shapeScratch[:allMark]
+		if w.err != nil {
+			return 0
+		}
+		alive = (alive &^ allCovered) | (survived & allCovered)
+		if alive == 0 {
+			return 0
+		}
+	}
+
+	// Evaluate AnyOf / OneOf once per unique surviving group node.
+	for i := start; i < end; i++ {
+		g := w.shapeScratch[i]
+		m := g.mask & alive
+		if m == 0 {
+			continue
+		}
+		if len(g.node.AnyOf) > 0 {
+			matched := false
+			for _, c := range g.node.AnyOf {
+				if w.shape(c, value, active, depth+1) {
+					matched = true
+					break
+				}
+				if w.err != nil {
+					return 0
+				}
+			}
+			if !matched {
+				alive &^= m
+				if alive == 0 {
+					return 0
+				}
+				continue
+			}
+		}
+		if len(g.node.OneOf) > 0 {
+			matched := false
+			for _, c := range g.node.OneOf {
+				if w.shape(c, value, active, depth+1) {
+					matched = true
+					break
+				}
+				if w.err != nil {
+					return 0
+				}
+			}
+			if !matched {
+				alive &^= m
+				if alive == 0 {
+					return 0
+				}
+			}
+		}
+	}
+
+	if w.err != nil {
+		return 0
+	}
+	return alive
 }

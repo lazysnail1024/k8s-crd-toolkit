@@ -27,7 +27,7 @@ import (
 const modulePath = "github.com/lazysnail1024/k8s-crd-toolkit"
 
 var (
-	runtimeDirs      = []string{"source", "edit", "yamlview", "yamlvalue", "schemaquery", "index", "workspace"}
+	runtimeDirs      = []string{"source", "edit", "yamlview", "yamlvalue", "schemaquery", "schemacompile", "schemavalidate", "index", "workspace"}
 	runtimeRootFiles = []string{"go.mod", "go.sum", "LICENSE", "CONTRACT.md"}
 	nativeStages     = []string{"source", "edit", "yaml", "yamlvalue", "schemaquery", "audit", "budget", "retention", "resume", "resources", "index", "workspace"}
 	deliveryStages   = []string{"source", "edit", "yaml", "yamlvalue", "schemaquery", "audit", "resources", "index", "workspace"}

@@ -94,6 +94,36 @@ func (n Node) Kind() NodeKind        { return n.data.kind() }
 func (n Node) Span() source.Span {
 	return source.Span{Start: int(n.data.start), End: int(n.data.end)}
 }
+func (n Node) MemberCount() int {
+	if n.arena == nil || n.data.kind() != Mapping {
+		return 0
+	}
+	return n.data.childCount()
+}
+func (n Node) MemberAt(i int) Member {
+	cnt := n.MemberCount()
+	if i < 0 || i >= cnt {
+		panic("yamlview: member index out of range")
+	}
+	m := n.arena.members[int(n.data.childStart)+i]
+	return Member{
+		Key:   Node{arena: n.arena, data: m.key},
+		Value: Node{arena: n.arena, data: m.value},
+	}
+}
+func (n Node) ElementCount() int {
+	if n.arena == nil || n.data.kind() != Sequence {
+		return 0
+	}
+	return n.data.childCount()
+}
+func (n Node) ElementAt(i int) Node {
+	cnt := n.ElementCount()
+	if i < 0 || i >= cnt {
+		panic("yamlview: element index out of range")
+	}
+	return Node{arena: n.arena, data: n.arena.nodes[int(n.data.childStart)+i]}
+}
 func (n Node) Members() []Member {
 	cnt := n.data.childCount()
 	if n.arena == nil || n.data.kind() != Mapping || cnt == 0 {

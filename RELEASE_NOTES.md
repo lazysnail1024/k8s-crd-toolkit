@@ -1,34 +1,38 @@
-# k8s-crd-toolkit v0.0.1-alpha.3
+# k8s-crd-toolkit v0.0.1-alpha.4
 
-The public alpha tag named by `VERSION` is delivered as a **Go module source dependency**; it contains no standalone executable. This tag uses the `toolkit-design-6` contract. This file describes the scope of the tag; for the current implementation on `main`, see the [README](README.md) and the [public contract](CONTRACT.md).
+The public alpha tag named by `VERSION` is delivered as a **Go module source dependency**; it contains no standalone executable. This tag uses the `toolkit-design-7` contract (backward compatible with all `toolkit-design-6` declarations). This file describes the scope of the tag; for the current implementation on `main`, see the [README](README.md) and the [public contract](CONTRACT.md).
 
 ## Capabilities
 
 - Immutable source snapshots, UTF-8/UTF-16 coordinate conversion, and validated sequential and same-snapshot edits.
-- Fault-tolerant multi-document YAML structure with original source spans; strict effective values with bounded alias/merge projection and provenance.
-- Bounded field, type and candidate queries over caller-compiled JSON Schema graphs.
+- Fault-tolerant multi-document YAML structure with original source spans and zero-allocation read-only child accessors; direct CST projection for ordinary documents and bounded alias/merge projection with provenance.
+- High-speed Draft 2020-12 JSON Schema compilation with `$defs` pointer deduplication (`schemacompile`), zero-allocation validation with cross-branch subtree memoization (`schemavalidate`), and bounded incremental/batched editor queries (`schemaquery`).
 - Incremental definition/reference summaries, cancellable work-bounded symbol queries, stale-result rejection and dependency invalidation.
 - Authoritative open buffers, bounded work queues, batched directory discovery and reconciliation after a complete scan.
 
-## Changes since v0.0.1-alpha.2
+## Changes since v0.0.1-alpha.3
 
-### Performance and architecture
+### Public API additions (`toolkit-design-7`)
 
-All public declarations, input/work/depth budgets, cancellation semantics and `toolkit-design-6` guarantees remain unchanged:
+All existing `toolkit-design-6` declarations, input/work/depth budgets, cancellation semantics, and module dependencies (`go.mod` / `go.sum`) remain unchanged:
 
-- `yamlview`: added a single-pass pure-Go YAML CST fast path with flat pointer-free (`noscan`) arena storage, reducing GC pointer scanning and eliminating CGO crossings for well-formed documents while falling back losslessly to Tree-sitter on uncommon syntax or damage.
-- `yamlview/internal/parser`: switched Tree-sitter to the native libc allocator, replaced O(N^2) child indexing with O(N) `TreeCursor` traversal, cached field names, reused parsers per worker, added lazy idle-reclaiming worker lifecycle management (`Close` and idle OS-thread expiry), and isolated CGO behind `cgo && !purego` / `!cgo || purego` build tags so callers can also compile pure-Go builds (`CGO_ENABLED=0` or `-tags purego`).
-- `yamlvalue`: added a single-pass direct YAML 1.1 projector for ordinary plain-key documents, removing multi-pass re-encoding overhead, and reduced allocations on the anchor/merge graph path.
-- `source` and `edit`: compacted line offset tables to 4 bytes per line (`[]uint32`) with SWAR ASCII/newline scanning, O(1) ASCII coordinate lookups, and single-pass pre-sized edit construction.
-- `schemaquery`: replaced `panic`/`recover` traversal with stack-based error propagation, added bitset type tables and compatibility caching, and avoided redundant validation-error allocations on mismatched finite branches.
-- `index` and `workspace`: eliminated `container/heap` boxing and unnecessary `runtime.Gosched` calls during bounded prefix scans, added URI upper-bound pruning when truncated, and unified `workspace` queues and scanner lists on a generic zero-boxing intrusive list with freelist recycling.
-- Added standard `testing.B` benchmarks across all seven public packages (`go test -bench=. -benchmem ./...`) and differential fuzz suites for the `yamlview` and `yamlvalue` fast paths.
+- `yamlview`: added zero-allocation indexed child accessors `MemberCount()`, `MemberAt(int)`, `ElementCount()`, and `ElementAt(int)` on `Node` alongside unchanged slice-copying `Members()` / `Elements()`.
+- `schemaquery`: added concurrency-safe read-only graph pre-indexing (`Prepare(root) *Prepared`), immutable incremental stepping (`Cursor` with `Root`, `At`, `StepProperty`, `StepItem`, `AllowsKey`, `Type`, `Properties`, `Nodes`, `Ambiguous`, `Empty`), and single-pass batched property aggregation (`Properties`, `PropertyInfo`).
+- `schemacompile` (new public package): added single-pass Draft 2020-12 raw JSON Schema compilation (`Compile`, `Cache`, `NewCache`, `(*Cache).Compile`) with slab allocation, leaf singletons, and intra-/cross-document `$defs` pointer deduplication, falling back transparently to `jsonschema.NewCompiler()`.
+- `schemavalidate` (new public package): added zero-allocation boolean validation (`Valid`, `ValidMemo`, `Validate`, `ValidateMemo`) and per-call cross-branch subtree memoization (`Memo`, `NewMemo`, `(*Memo).Reset`), falling back transparently to `(*jsonschema.Schema).Validate`.
 
-### Repository and verification hygiene
+### Performance and internal improvements
 
-- Migrated the verification and delivery harness to the standalone pure-Go `tools/devtool` module with AST-enforced repository invariants (`lint-repo`) and vendorless downstream LSP verification.
-- Updated slow-path cancellation and leak tests in `tests/consumer` to exercise both the pure-Go fast path and the native Tree-sitter fallback without weakening any assertion or resource threshold.
-- Verified with Go 1.27.3 across `go vet`, `lint-repo`, full `-race` unit and consumer stages, pure-Go (`CGO_ENABLED=0` and `-tags purego`) builds, deterministic fuzz seeds, `native-consumer` contract inventory, and all 35 registered behavior ablations.
+- `yamlvalue`: replaced the duplicate standalone YAML lexer in `fastproject.go` with direct CST projection from `yamlview.Document` (`fastProjectFromView`) using the new zero-allocation child accessors, and fixed YAML 1.1 plain-integer handling for `-_0` edge cases.
+- `schemaquery`:
+  - Rewrote multi-branch `SelectShapes` using 64-branch `uint64` bitmask pointer grouping, stack-seeded reusable scratch storage, uniform `Items2020` array shortcuts, and zero-allocation small-integer index formatting (`smallInts`), eliminating repeated traversal of shared `$defs` subtrees (~26x faster on 25-branch auto schemas).
+  - Enabled lazy compatibility, finiteness, path-check, and type-mask memoization plus `schemavalidate.ValidMemo` across multi-branch `anyOf`/`oneOf` queries, while keeping single-branch and 2-way `oneOf` paths free of hash-map allocations (`Type`: 0 allocs/op).
+  - Added single-branch stack-inline fast paths in `Cursor` (`StepProperty`, `StepItem`, `AllowsKey`, `Type`: 0 allocs/op after shared `$defs` collapse; ~37x faster and ~589x fewer allocations than repeated root `Lookup` on 500-object 25-branch scans).
+- Updated `tools/devtool` (`runtimeDirs`) so `schemacompile` and `schemavalidate` are included in content snapshots, offline delivery archives, and AST-enforced domain isolation checks (`lint-repo`).
+
+### Verification
+
+- Verified with Go 1.27.3 across `go vet`, `tools/devtool` unit tests, `lint-repo` (9 public packages), full `-race` unit and consumer suites, pure-Go (`CGO_ENABLED=0` and `-tags purego`) builds, deterministic fuzz seeds, independent `native-consumer` contract inventory, offline `delivery`, Go mutation fuzzing, and all 35 registered behavior ablations.
 
 ## Integration requirements and boundaries
 
@@ -40,6 +44,6 @@ All public declarations, input/work/depth budgets, cancellation semantics and `t
 
 ## Relationship between releases and ongoing development
 
-Published tags and releases keep their original contents. Later changes on `main` do not enter `v0.0.1-alpha.3`, and they do not claim that newer tests were run against this tag. The release workflow creates a release only after full main-branch acceptance, only while the accepted commit is still the remote `main`, and only when the tag is unused; existing releases are never overwritten.
+Published tags and releases keep their original contents. Later changes on `main` do not enter `v0.0.1-alpha.4`, and they do not claim that newer tests were run against this tag. The release workflow creates a release only after full main-branch acceptance, only while the accepted commit is still the remote `main`, and only when the tag is unused; existing releases are never overwritten.
 
 A new version must update `VERSION` and this file explicitly and run the current acceptance process in [DEVELOPMENT.md](DEVELOPMENT.md). This project is still alpha; the public interface is not yet stable.
