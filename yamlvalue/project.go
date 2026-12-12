@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
@@ -229,11 +230,25 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 	bail(ctx.Err())
 	bailIf(len(tree.Content) != 1, projErr("Expected one YAML document"))
 	bailIf(oversizedScalar(syntax), budgetErr("scalar exceeds 1 MiB limit"))
-	allowFastScalar := plainKeys || strings.IndexByte(raw, '&') >= 0
+	hasBang := strings.IndexByte(raw, '!') >= 0
+	var rawLineStarts []int
+	if hasBang {
+		rawLineStarts = yamlLineStarts(raw)
+	}
+	allowFastScalar := plainKeys || (!hasBang && strings.IndexByte(raw, '&') >= 0)
 	var scalarValues map[*yamlv3.Node]any
 	scalar := func(n *yamlv3.Node) any {
 		if v, ok := scalarValues[n]; ok {
 			return v
+		}
+		if hasBang && hasNonSpecificBangTag(raw, rawLineStarts, n) {
+			bailIf(n == nil || n.Kind != yamlv3.ScalarNode, projErr("Only standard YAML scalars can establish values"))
+			bailIf(len(n.Value) > 1024*1024, budgetErr("scalar exceeds 1 MiB limit"))
+			if scalarValues == nil {
+				scalarValues = make(map[*yamlv3.Node]any, 16)
+			}
+			scalarValues[n] = n.Value
+			return n.Value
 		}
 		v, serr := strictScalarFast(n, allowFastScalar)
 		bail(serr)
@@ -243,6 +258,14 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 		scalarValues[n] = v
 		return v
 	}
+	keyScalar := func(n *yamlv3.Node) any {
+		if hasBang && hasNonSpecificBangTag(raw, rawLineStarts, n) {
+			v, serr := strictScalarFast(n, false)
+			bail(serr)
+			return v
+		}
+		return scalar(n)
+	}
 	graph, syntaxNodes := false, 0
 	var inspect func(*yamlv3.Node)
 	inspect = func(n *yamlv3.Node) {
@@ -250,7 +273,7 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 		if syntaxNodes&255 == 0 {
 			bail(ctx.Err())
 		}
-		bailIf(options.RejectExplicitTags && n.Style&yamlv3.TaggedStyle != 0, projErr("explicit YAML tag is not evaluated"))
+		bailIf(options.RejectExplicitTags && (n.Style&yamlv3.TaggedStyle != 0 || (hasBang && hasNonSpecificBangTag(raw, rawLineStarts, n))), projErr("explicit YAML tag is not evaluated"))
 		graph = graph || n.Kind == yamlv3.AliasNode || n.Tag == "!!merge"
 		bailIf(n.Tag != "" && !strings.HasPrefix(n.LongTag(), "tag:yaml.org,2002:"), projErr("Custom YAML tags cannot be projected safely"))
 		bailIf(n.Kind == yamlv3.ScalarNode && len(n.Value) > 1024*1024, budgetErr("scalar exceeds 1 MiB limit"))
@@ -266,7 +289,7 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 					name, ok = plainIdentifierKey(c)
 				}
 				if !ok {
-					name, ok = scalar(c).(string)
+					name, ok = keyScalar(c).(string)
 					bailIf(!ok, projErr("Only string mapping keys are supported"))
 				}
 				if keys != nil {
@@ -389,6 +412,15 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 					continue
 				}
 				k, ko := walk(key, depth+1)
+				if hasBang {
+					target := key
+					for target != nil && target.Kind == yamlv3.AliasNode {
+						target = target.Alias
+					}
+					if hasNonSpecificBangTag(raw, rawLineStarts, target) {
+						k = keyScalar(target)
+					}
+				}
 				name, ok := k.(string)
 				bailIf(!ok, projErr("Only string mapping keys are supported"))
 				_, exists := vals[name]
@@ -439,4 +471,99 @@ func Project(ctx context.Context, snapshot source.Snapshot, doc yamlview.Documen
 	value, origin := walk(tree.Content[0], 0)
 	bail(ctx.Err())
 	return Result{Value: value, Origin: origin, Nodes: allowance - remaining, LogicalNodes: logicalNodes(value), Shared: sharedSpans}, nil
+}
+
+func yamlLineStarts(raw string) []int {
+	starts := []int{0}
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		if c == '\n' {
+			i++
+			starts = append(starts, i)
+			continue
+		}
+		if c == '\r' {
+			i++
+			if i < len(raw) && raw[i] == '\n' {
+				i++
+			}
+			starts = append(starts, i)
+			continue
+		}
+		if c >= 0x80 {
+			r, sz := utf8.DecodeRuneInString(raw[i:])
+			i += sz
+			if r == '\u0085' || r == '\u2028' || r == '\u2029' {
+				starts = append(starts, i)
+			}
+			continue
+		}
+		i++
+	}
+	return starts
+}
+
+// hasNonSpecificBangTag reports whether n carries a YAML non-specific `!` tag,
+// which gopkg.in/yaml.v3 parses without setting yamlv3.TaggedStyle.
+func hasNonSpecificBangTag(raw string, lineStarts []int, n *yamlv3.Node) bool {
+	if n == nil || n.Style&yamlv3.TaggedStyle != 0 || n.Line <= 0 || n.Column <= 0 || n.Line > len(lineStarts) {
+		return false
+	}
+	pos := lineStarts[n.Line-1]
+	for col := 1; col < n.Column && pos < len(raw); col++ {
+		if raw[pos] < 0x80 {
+			pos++
+		} else {
+			_, sz := utf8.DecodeRuneInString(raw[pos:])
+			pos += sz
+		}
+	}
+	if pos >= len(raw) {
+		return false
+	}
+	if isStandaloneBang(raw, pos) {
+		return true
+	}
+	if raw[pos] == '&' {
+		pos++
+		for pos < len(raw) {
+			c := raw[pos]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == ',' || c == '[' || c == ']' || c == '{' || c == '}' {
+				break
+			}
+			pos++
+		}
+		for pos < len(raw) {
+			c := raw[pos]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				pos++
+				continue
+			}
+			if c == '#' {
+				for pos < len(raw) && raw[pos] != '\n' && raw[pos] != '\r' {
+					pos++
+				}
+				continue
+			}
+			break
+		}
+		return isStandaloneBang(raw, pos)
+	}
+	return false
+}
+
+func isStandaloneBang(raw string, pos int) bool {
+	if pos >= len(raw) || raw[pos] != '!' {
+		return false
+	}
+	if pos+1 == len(raw) {
+		return true
+	}
+	next := raw[pos+1]
+	if next < 0x80 {
+		return next == ' ' || next == '\t' || next == '\r' || next == '\n' ||
+			next == ',' || next == '[' || next == ']' || next == '{' || next == '}'
+	}
+	r, _ := utf8.DecodeRuneInString(raw[pos+1:])
+	return r == '\u0085' || r == '\u2028' || r == '\u2029'
 }

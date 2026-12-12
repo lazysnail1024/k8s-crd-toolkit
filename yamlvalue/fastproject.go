@@ -307,7 +307,7 @@ func (p *viewProjector) decodeKey(k yamlview.Node, inFlow bool) (string, bool) {
 		return "", false
 	}
 	s := k.Raw()
-	if len(s) == 0 {
+	if len(s) == 0 || len(s) >= 1000 {
 		return "", false
 	}
 	switch s[0] {

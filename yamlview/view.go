@@ -103,7 +103,7 @@ func (n Node) MemberCount() int {
 func (n Node) MemberAt(i int) Member {
 	cnt := n.MemberCount()
 	if i < 0 || i >= cnt {
-		panic("yamlview: member index out of range")
+		return Member{}
 	}
 	m := n.arena.members[int(n.data.childStart)+i]
 	return Member{
@@ -120,7 +120,7 @@ func (n Node) ElementCount() int {
 func (n Node) ElementAt(i int) Node {
 	cnt := n.ElementCount()
 	if i < 0 || i >= cnt {
-		panic("yamlview: element index out of range")
+		return Node{}
 	}
 	return Node{arena: n.arena, data: n.arena.nodes[int(n.data.childStart)+i]}
 }

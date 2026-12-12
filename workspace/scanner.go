@@ -27,9 +27,9 @@ type (
 		Issues           []ScanIssue
 	}
 	directoryWork struct {
-		path                 string
-		priority, discovered bool
-		links                listLink[directoryWork]
+		path                         string
+		priority, discovered, queued bool
+		links                        listLink[directoryWork]
 	}
 	directoryCursor struct {
 		work    *directoryWork
@@ -95,14 +95,16 @@ func (s *Scanner) enqueue(path string, priority, discovered bool) error {
 	if el, exists := s.seen[path]; exists {
 		if priority && el != nil {
 			el.priority = true
-			s.pending.MoveToFront(el)
+			if el.queued {
+				s.pending.MoveToFront(el)
+			}
 		}
 		return nil
 	}
 	if len(s.seen) >= s.maximum {
 		return ErrLimit
 	}
-	work := &directoryWork{path: path, priority: priority, discovered: discovered}
+	work := &directoryWork{path: path, priority: priority, discovered: discovered, queued: true}
 	if priority {
 		s.pending.PushFront(work)
 	} else {
@@ -189,6 +191,7 @@ func (s *Scanner) Next(ctx context.Context, maxWork int) (batch Batch, err error
 				return batch, ctx.Err()
 			}
 			s.pending.Remove(work)
+			work.queued = false
 			if oerr != nil {
 				s.seen[work.path] = nil
 				s.issue(&batch, work.path, oerr)

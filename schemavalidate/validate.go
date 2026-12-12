@@ -403,7 +403,7 @@ func evalUncached(s *jsonschema.Schema, v any, memo *Memo, depth int) (bool, boo
 		if !ok {
 			return false, false
 		}
-		if s.DraftVersion > 0 && s.DraftVersion < 2019 {
+		if s.DraftVersion < 2019 {
 			return rv, true
 		}
 		if !rv {
@@ -639,7 +639,7 @@ func evalArray(s *jsonschema.Schema, arr []any, memo *Memo, depth int) (bool, bo
 		}
 	}
 
-	if s.DraftVersion > 0 && s.DraftVersion < 2020 {
+	if s.DraftVersion < 2020 {
 		evaluated := 0
 		switch items := s.Items.(type) {
 		case *jsonschema.Schema:

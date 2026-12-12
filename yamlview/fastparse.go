@@ -75,13 +75,14 @@ var scratchPool = sync.Pool{
 }
 
 type fastParser struct {
-	ctx     context.Context
-	text    string
-	pos     int
-	n       int
-	steps   int
-	arena   *viewArena
-	scratch *fastScratch
+	ctx        context.Context
+	text       string
+	pos        int
+	n          int
+	steps      int
+	flowMinCol int
+	arena      *viewArena
+	scratch    *fastScratch
 }
 
 func (p *fastParser) pushMember(m compactMember) {
@@ -155,11 +156,12 @@ func fastParse(ctx context.Context, text string) (View, bool, error) {
 
 	arena := &viewArena{text: text}
 	p := fastParser{
-		ctx:     ctx,
-		text:    text,
-		n:       len(text),
-		arena:   arena,
-		scratch: sc,
+		ctx:        ctx,
+		text:       text,
+		n:          len(text),
+		flowMinCol: -1,
+		arena:      arena,
+		scratch:    sc,
 	}
 
 	var docs []Document
@@ -796,14 +798,20 @@ func (p *fastParser) parseIndentedBlockValue(col, parentCol int, allowSameIndent
 	}
 	if c == '{' || c == '[' || c == '|' || c == '>' || c == '&' || c == '!' || c == '?' || c == '@' || c == '`' {
 		if c == '{' {
+			prevMin := p.flowMinCol
+			p.flowMinCol = parentCol
 			n, ok := p.parseFlowMapping(depth + 1)
+			p.flowMinCol = prevMin
 			if !ok || !p.consumeRestOfLineOnlyComment() {
 				return compactNode{}, false
 			}
 			return n, true
 		}
 		if c == '[' {
+			prevMin := p.flowMinCol
+			p.flowMinCol = parentCol
 			n, ok := p.parseFlowSequence(depth + 1)
+			p.flowMinCol = prevMin
 			if !ok || !p.consumeRestOfLineOnlyComment() {
 				return compactNode{}, false
 			}
@@ -850,13 +858,19 @@ func (p *fastParser) parseInlineValue(parentCol int, allowSameIndentSeq bool, de
 	c := text[p.pos]
 	switch c {
 	case '{':
+		prevMin := p.flowMinCol
+		p.flowMinCol = parentCol
 		node, ok := p.parseFlowMapping(depth + 1)
+		p.flowMinCol = prevMin
 		if !ok || !p.consumeRestOfLineOnlyComment() {
 			return compactNode{}, false
 		}
 		return node, true
 	case '[':
+		prevMin := p.flowMinCol
+		p.flowMinCol = parentCol
 		node, ok := p.parseFlowSequence(depth + 1)
+		p.flowMinCol = prevMin
 		if !ok || !p.consumeRestOfLineOnlyComment() {
 			return compactNode{}, false
 		}
@@ -1139,6 +1153,7 @@ func (p *fastParser) parseBlockScalar(parentCol int) (compactNode, bool) {
 	}
 
 	contentIndent := -1
+	maxBlankIndent := -1
 	if explicitIndent > 0 {
 		contentIndent = parentCol + explicitIndent
 	}
@@ -1154,8 +1169,12 @@ func (p *fastParser) parseBlockScalar(parentCol int) (compactNode, bool) {
 		}
 		spaces := j - lineStart
 		if j >= n || text[j] == '\n' || text[j] == '\r' {
-			if contentIndent >= 0 && spaces > contentIndent {
-				return compactNode{}, false
+			if contentIndent >= 0 {
+				if spaces > contentIndent {
+					return compactNode{}, false
+				}
+			} else if spaces > maxBlankIndent {
+				maxBlankIndent = spaces
 			}
 			p.pos = j
 			if !p.consumeEOL() {
@@ -1164,8 +1183,11 @@ func (p *fastParser) parseBlockScalar(parentCol int) (compactNode, bool) {
 			continue
 		}
 		if contentIndent < 0 {
-			if spaces <= parentCol {
+			if spaces <= parentCol || maxBlankIndent > spaces {
 				p.pos = lineStart
+				if maxBlankIndent > spaces {
+					return compactNode{}, false
+				}
 				break
 			}
 			contentIndent = spaces
@@ -1201,14 +1223,21 @@ func (p *fastParser) parseBlockScalar(parentCol int) (compactNode, bool) {
 
 func (p *fastParser) skipFlowSpace() bool {
 	text, n := p.text, p.n
+	atLineStart := false
+	lineSpaces := 0
 	for p.pos < n {
 		c := text[p.pos]
 		if c == ' ' {
 			p.pos++
+			if atLineStart {
+				lineSpaces++
+			}
 			continue
 		}
 		if c == '\n' {
 			p.pos++
+			atLineStart = true
+			lineSpaces = 0
 			if isDocMarker(text, p.pos, '-') || isDocMarker(text, p.pos, '.') {
 				return false
 			}
@@ -1217,6 +1246,8 @@ func (p *fastParser) skipFlowSpace() bool {
 		if c == '\r' {
 			if p.pos+1 < n && text[p.pos+1] == '\n' {
 				p.pos += 2
+				atLineStart = true
+				lineSpaces = 0
 				if isDocMarker(text, p.pos, '-') || isDocMarker(text, p.pos, '.') {
 					return false
 				}
@@ -1228,6 +1259,7 @@ func (p *fastParser) skipFlowSpace() bool {
 			if p.pos > 0 && text[p.pos-1] != ' ' && text[p.pos-1] != '\n' {
 				return false
 			}
+			atLineStart = false
 			for p.pos < n {
 				if f := charClass[text[p.pos]]; f&commentMask != 0 {
 					if f&chEOL != 0 {
@@ -1242,6 +1274,9 @@ func (p *fastParser) skipFlowSpace() bool {
 			continue
 		}
 		if c == '\t' {
+			return false
+		}
+		if atLineStart && p.flowMinCol >= 0 && lineSpaces <= p.flowMinCol {
 			return false
 		}
 		break
@@ -1379,10 +1414,10 @@ func (p *fastParser) parseFlowKey() (compactNode, bool, bool) {
 	}
 	switch text[start] {
 	case '"':
-		node, ok := p.parseDoubleQuoted(-1)
+		node, ok := p.parseDoubleQuoted(p.flowMinCol)
 		return node, true, ok
 	case '\'':
-		node, ok := p.parseSingleQuoted(-1)
+		node, ok := p.parseSingleQuoted(p.flowMinCol)
 		return node, true, ok
 	case '*':
 		end, ok := scanAnchorName(text, start+1)
@@ -1460,9 +1495,9 @@ func (p *fastParser) parseFlowValue(depth int) (compactNode, bool) {
 	case '[':
 		return p.parseFlowSequence(depth + 1)
 	case '"':
-		return p.parseDoubleQuoted(-1)
+		return p.parseDoubleQuoted(p.flowMinCol)
 	case '\'':
-		return p.parseSingleQuoted(-1)
+		return p.parseSingleQuoted(p.flowMinCol)
 	case '*':
 		start := p.pos
 		end, ok := scanAnchorName(text, start+1)

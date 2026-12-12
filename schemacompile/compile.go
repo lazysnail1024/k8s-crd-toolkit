@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"math/big"
 	"reflect"
 	"regexp"
@@ -161,10 +162,28 @@ func fallbackCompileValue(url string, val any) (*jsonschema.Schema, error) {
 	return comp.Compile(url)
 }
 
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func hasValidPercentEscapes(s string) bool {
+	for i := strings.IndexByte(s, '%'); i >= 0; {
+		if i+2 >= len(s) || !isHexDigit(s[i+1]) || !isHexDigit(s[i+2]) {
+			return false
+		}
+		next := strings.IndexByte(s[i+3:], '%')
+		if next < 0 {
+			return true
+		}
+		i += 3 + next
+	}
+	return true
+}
+
 // hasURIScheme checks whether u is an absolute URI with an RFC 3986 scheme and
 // no fragment, excluding Windows drive-letter paths (e.g. "C:\...").
 func hasURIScheme(u string) bool {
-	if u == "" || strings.IndexByte(u, '#') >= 0 {
+	if u == "" || strings.IndexByte(u, '#') >= 0 || !hasValidPercentEscapes(u) {
 		return false
 	}
 	if len(u) >= 3 && u[1] == ':' && u[2] == '\\' {
@@ -192,7 +211,7 @@ func isDraft2020URL(s string) bool {
 }
 
 func isValidFastID(id string) bool {
-	if id == "" || strings.IndexByte(id, '#') >= 0 {
+	if id == "" || strings.IndexByte(id, '#') >= 0 || !hasValidPercentEscapes(id) {
 		return false
 	}
 	for i := range len(id) {
@@ -348,10 +367,11 @@ type fastCompiler struct {
 	dedupFalse   *jsonschema.Schema
 	dedupTypes   map[string]*jsonschema.Schema
 	defsRaw      map[string]rawSpan
-	defsCompiled map[string]*jsonschema.Schema
-	defsInProg   map[string]bool
-	pendingRefs  []pendingRef
-	localEnums   map[string]*jsonschema.Enum
+	defsCompiled  map[string]*jsonschema.Schema
+	defsInProg    map[string]bool
+	pendingRefs   []pendingRef
+	boundRefCount int
+	localEnums    map[string]*jsonschema.Enum
 	localRegexps map[string]*regexp.Regexp
 	rootSchema   *jsonschema.Schema
 	rootSeenDefs bool
@@ -532,6 +552,7 @@ func (c *Cache) tryFastCompile(url string, raw []byte, opts Options) (*jsonschem
 }
 
 func (fc *fastCompiler) bindRef(owner *jsonschema.Schema, refStr string) bool {
+	fc.boundRefCount++
 	if refStr == "#" {
 		owner.Ref = fc.rootSchema
 		return true
@@ -585,6 +606,10 @@ func (fc *fastCompiler) parseDefsDirect(i int, depth int) (int, bool) {
 			return 0, false
 		}
 		fc.pathBuf = appendEscapedPointerToken(fc.pathBuf[:prefixMark], name)
+		if _, dup := fc.defsCompiled[name]; dup {
+			fc.pathBuf = fc.pathBuf[:baseMark]
+			return 0, false
+		}
 		slot := fc.allocSchema()
 		fc.defsCompiled[name] = slot
 		switch s[i] {
@@ -713,8 +738,9 @@ func (fc *fastCompiler) compileDefCached(name string, depth int) (*jsonschema.Sc
 
 	rawSlice := fc.src[span.start:span.end]
 	hasRef := strings.Index(rawSlice, `"$ref"`) >= 0
+	hasUnicodeEscape := strings.Index(rawSlice, `\u`) >= 0
 	cacheKey := ""
-	canCache := fc.cache != nil
+	canCache := fc.cache != nil && !hasUnicodeEscape
 	if canCache {
 		if !hasRef {
 			cacheKey = rawSlice
@@ -781,7 +807,7 @@ func (fc *fastCompiler) compileDefCached(name string, depth int) (*jsonschema.Sc
 	fc.localEnums = sub.localEnums
 	fc.localRegexps = sub.localRegexps
 
-	if canCache {
+	if canCache && (hasRef || sub.boundRefCount == 0) {
 		storedKey := cacheKey
 		if !hasRef {
 			storedKey = defSrc
@@ -1892,8 +1918,10 @@ func parseJSONNumberRat(v any) (*big.Rat, bool) {
 	case json.Number:
 		return new(big.Rat).SetString(string(x))
 	case float64:
-		r := new(big.Rat).SetFloat64(x)
-		return r, r != nil
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return nil, false
+		}
+		return new(big.Rat).SetString(strconv.FormatFloat(x, 'g', -1, 64))
 	case int:
 		return big.NewRat(int64(x), 1), true
 	case int64:
