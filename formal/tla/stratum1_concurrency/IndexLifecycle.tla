@@ -67,10 +67,15 @@ FactCatalog ==
 UseCount(f) == Len(f.refs) + Len(f.deps)
 
 \* Go: index/facts.go:L13-L38
-FactBytes(f) == 4 * Len(f.syms) + 2 * Len(f.refs) + 2 * Len(f.deps)
+\* Supports explicit exact byte length (f.bytes) from real Go traces while keeping
+\* the compact formula for model checking FactCatalog.
+FactBytes(f) ==
+    IF "bytes" \in DOMAIN f THEN f.bytes
+    ELSE 4 * Len(f.syms) + 2 * Len(f.refs) + 2 * Len(f.deps)
 
 \* Go: index/facts.go:L108-L134
-NormSym(s) == [id |-> s.id, key |-> s.key, name |-> s.name]
+NormSym(s) == [id |-> s.id, key |-> s.key, name |-> s.name,
+               kind |-> IF "kind" \in DOMAIN s THEN s.kind ELSE ""]
 NormSyms(seq) == [i \in 1..Len(seq) |-> NormSym(seq[i])]
 
 SameMeaning(a, b) ==
@@ -165,8 +170,10 @@ Init ==
     /\ stringsCount = 0
     /\ changeErrFlag = FALSE
 
+\* Pure authoritative transition evaluators shared with trace/IndexTraceValidate.tla via INSTANCE.
+
 \* Go: index/index.go:L61-L98 Begin(uri, scope, revision)
-Begin(uri, sc, rev) ==
+EvalBegin(uri, sc, rev) ==
     LET hasEntry == uri \in DOMAIN files
         e == IF hasEntry THEN files[uri] ELSE [uri |-> Nil, scope |-> Nil, revision |-> 0, serial |-> 0, data |-> NoData]
         revOK == ~hasEntry \/ rev >= e.revision
@@ -174,47 +181,64 @@ Begin(uri, sc, rev) ==
         fileCapOK == hasEntry \/ (Cardinality(DOMAIN files) < LimFiles /\ URILen[uri] <= LimBytes - stringsCount)
         scopeCapOK == ScopeLen[sc] <= LimBytes - baseBytes
         genOK == generation < MaxGen
-    IN IF ~revOK \/ ~fileCapOK \/ ~scopeCapOK \/ ~genOK THEN
-           UNCHANGED vars
+    IN IF ~revOK THEN
+           [ok |-> FALSE, errKind |-> "ErrStale", serial |-> 0,
+            generation |-> generation, files |-> files, scopes |-> scopes, stringsCount |-> stringsCount]
+       ELSE IF ~fileCapOK \/ ~scopeCapOK THEN
+           [ok |-> FALSE, errKind |-> "ErrLimit", serial |-> 0,
+            generation |-> generation, files |-> files, scopes |-> scopes, stringsCount |-> stringsCount]
+       ELSE IF ~genOK THEN
+           [ok |-> FALSE, errKind |-> "ErrGen", serial |-> 0,
+            generation |-> generation, files |-> files, scopes |-> scopes, stringsCount |-> stringsCount]
        ELSE
            LET nextGen == generation + 1
                oldData == IF hasEntry THEN e.data ELSE NoData
-               \* Go: L89-L91 detach intermediate abandoned scope
                scAfterDetach ==
                    IF hasEntry /\ e.scope # sc /\ (~oldData.present \/ oldData.scope # e.scope)
                    THEN DetachScope(scopes, e.scope, uri, nextGen)
                    ELSE scopes
                newEntry == [uri |-> uri, scope |-> sc, revision |-> rev,
                             serial |-> nextGen, data |-> oldData]
-               \* Go: L93 attach destination scope as pending
                scAfterDest == AttachScope(scAfterDetach, sc, uri, TRUE, nextGen)
-               \* Go: L94-L96 attach old retained scope as pending during migration
                scFinal == IF oldData.present /\ oldData.scope # sc
                           THEN AttachScope(scAfterDest, oldData.scope, uri, TRUE, nextGen)
                           ELSE scAfterDest
-           IN /\ generation' = nextGen
-              /\ files' = MapPut(files, uri, newEntry)
-              /\ scopes' = scFinal
-              /\ stringsCount' = baseBytes + ScopeLen[sc]
-              /\ UNCHANGED <<definitions, dependencies, symbolsCount, usesCount, changeErrFlag>>
+           IN [ok |-> TRUE, errKind |-> Nil, serial |-> nextGen,
+               generation |-> nextGen, files |-> MapPut(files, uri, newEntry),
+               scopes |-> scFinal, stringsCount |-> baseBytes + ScopeLen[sc]]
+
+Begin(uri, sc, rev) ==
+    LET res == EvalBegin(uri, sc, rev)
+    IN IF ~res.ok THEN UNCHANGED vars
+       ELSE /\ generation' = res.generation
+            /\ files' = res.files
+            /\ scopes' = res.scopes
+            /\ stringsCount' = res.stringsCount
+            /\ UNCHANGED <<definitions, dependencies, symbolsCount, usesCount, changeErrFlag>>
 
 \* Go: index/index.go:L99-L131 Commit(ticket, facts)
-Commit(t, f) ==
+EvalCommit(t, f) ==
     LET validTicket ==
             /\ t.owner = OwnerSelf
             /\ t.uri \in DOMAIN files
             /\ files[t.uri].serial # 0
             /\ files[t.uri].serial = t.serial
-    IN IF ~validTicket THEN
-           UNCHANGED vars
+        noChange(ek) ==
+            [ok |-> FALSE, errKind |-> ek, generation |-> generation, files |-> files,
+             scopes |-> scopes, definitions |-> definitions, dependencies |-> dependencies,
+             symbolsCount |-> symbolsCount, usesCount |-> usesCount, stringsCount |-> stringsCount,
+             semanticChanged |-> FALSE, affected |-> {}, contractOK |-> TRUE]
+    IN IF ~validTicket THEN noChange("ErrStale")
        ELSE
            LET e == files[t.uri]
                fBytes == FactBytes(f)
                measureOK == Len(f.syms) <= LimSymbols /\ UseCount(f) <= LimRefs /\ fBytes <= LimBytes
                fitsOK == ScopeLen[e.scope] <= LimBytes - fBytes /\ Fits(e.data, f, fBytes + ScopeLen[e.scope])
                genOK == generation < MaxGen
-           IN IF ~measureOK \/ ~f.valid \/ ~fitsOK \/ ~genOK THEN
-                  UNCHANGED vars
+           IN IF ~measureOK THEN noChange("ErrLimit")
+              ELSE IF ~f.valid THEN noChange("ErrInvalid")
+              ELSE IF ~fitsOK THEN noChange("ErrLimit")
+              ELSE IF ~genOK THEN noChange("ErrGen")
               ELSE
                   LET nextGen == generation + 1
                       storedBytes == fBytes + ScopeLen[e.scope]
@@ -226,7 +250,6 @@ Commit(t, f) ==
                                 THEN AffectedByData(dependencies, e.scope, f)
                                 ELSE {}
                       affected == {e.uri} \cup affOld \cup affNew
-                      \* Verify contract: self URI always in affected; if !changed, only self URI is affected
                       contractOK == (e.uri \in affected) /\ (~changed => affected = {e.uri})
                       defsAfterForget == IF e.data.present THEN DelLinks(definitions, e.data.scope, e.uri, SymKeys(e.data.facts)) ELSE definitions
                       depsAfterForget == IF e.data.present THEN DelLinks(dependencies, e.data.scope, e.uri, DepKeys(e.data.facts)) ELSE dependencies
@@ -238,43 +261,79 @@ Commit(t, f) ==
                       strsBase == IF e.data.present THEN stringsCount - e.data.bytes ELSE stringsCount
                       newData == SomeData(e.scope, f, storedBytes)
                       newEntry == [e EXCEPT !.data = newData, !.serial = 0]
-                  IN /\ generation' = nextGen
-                     /\ files' = MapPut(files, e.uri, newEntry)
-                     /\ definitions' = AddLinks(defsAfterForget, e.scope, e.uri, SymKeys(f))
-                     /\ dependencies' = AddLinks(depsAfterForget, e.scope, e.uri, DepKeys(f))
-                     /\ scopes' = AttachScope(scAfterForget, e.scope, e.uri, FALSE, nextGen)
-                     /\ symbolsCount' = symsBase + Len(f.syms)
-                     /\ usesCount' = usesBase + UseCount(f)
-                     /\ stringsCount' = strsBase + storedBytes
-                     /\ changeErrFlag' = (changeErrFlag \/ ~contractOK)
+                  IN [ok |-> TRUE, errKind |-> Nil, generation |-> nextGen,
+                      files |-> MapPut(files, e.uri, newEntry),
+                      scopes |-> AttachScope(scAfterForget, e.scope, e.uri, FALSE, nextGen),
+                      definitions |-> AddLinks(defsAfterForget, e.scope, e.uri, SymKeys(f)),
+                      dependencies |-> AddLinks(depsAfterForget, e.scope, e.uri, DepKeys(f)),
+                      symbolsCount |-> symsBase + Len(f.syms),
+                      usesCount |-> usesBase + UseCount(f),
+                      stringsCount |-> strsBase + storedBytes,
+                      semanticChanged |-> changed,
+                      affected |-> affected,
+                      contractOK |-> contractOK]
+
+Commit(t, f) ==
+    LET res == EvalCommit(t, f)
+    IN IF ~res.ok THEN UNCHANGED vars
+       ELSE /\ generation' = res.generation
+            /\ files' = res.files
+            /\ definitions' = res.definitions
+            /\ dependencies' = res.dependencies
+            /\ scopes' = res.scopes
+            /\ symbolsCount' = res.symbolsCount
+            /\ usesCount' = res.usesCount
+            /\ stringsCount' = res.stringsCount
+            /\ changeErrFlag' = (changeErrFlag \/ ~res.contractOK)
 
 \* Go: index/index.go:L132-L148 Reuse(ticket)
-Reuse(t) ==
+EvalReuse(t) ==
     LET validTicket ==
             /\ t.owner = OwnerSelf
             /\ t.uri \in DOMAIN files
             /\ files[t.uri].serial # 0
             /\ files[t.uri].serial = t.serial
-    IN IF ~validTicket THEN
-           UNCHANGED vars
+        noChange(ek) ==
+            [ok |-> FALSE, errKind |-> ek, generation |-> generation, files |-> files,
+             scopes |-> scopes, semanticChanged |-> FALSE, affected |-> {}]
+    IN IF ~validTicket THEN noChange("ErrStale")
        ELSE
            LET e == files[t.uri]
-           IN IF (~e.data.present) \/ e.data.scope # e.scope \/ generation >= MaxGen THEN
-                  UNCHANGED vars
+           IN IF (~e.data.present) \/ e.data.scope # e.scope THEN noChange("ErrNoPrevious")
+              ELSE IF generation >= MaxGen THEN noChange("ErrGen")
               ELSE
                   LET nextGen == generation + 1
-                  IN /\ generation' = nextGen
-                     /\ files' = MapPut(files, e.uri, [e EXCEPT !.serial = 0])
-                     /\ scopes' = AttachScope(scopes, e.scope, e.uri, FALSE, nextGen)
-                     /\ UNCHANGED <<definitions, dependencies, symbolsCount, usesCount, stringsCount, changeErrFlag>>
+                  IN [ok |-> TRUE, errKind |-> Nil, generation |-> nextGen,
+                      files |-> MapPut(files, e.uri, [e EXCEPT !.serial = 0]),
+                      scopes |-> AttachScope(scopes, e.scope, e.uri, FALSE, nextGen),
+                      semanticChanged |-> FALSE, affected |-> {e.uri}]
+
+Reuse(t) ==
+    LET res == EvalReuse(t)
+    IN IF ~res.ok THEN UNCHANGED vars
+       ELSE /\ generation' = res.generation
+            /\ files' = res.files
+            /\ scopes' = res.scopes
+            /\ UNCHANGED <<definitions, dependencies, symbolsCount, usesCount, stringsCount, changeErrFlag>>
 
 \* Go: index/index.go:L149-L166 Remove(uri)
-Remove(uri) ==
-    IF uri \notin DOMAIN files \/ generation >= MaxGen THEN
-        UNCHANGED vars
+\* Note: Remove(uri) ALWAYS includes the removed uri in Affected when existed=TRUE.
+EvalRemove(uri) ==
+    IF uri \notin DOMAIN files THEN
+        [ok |-> TRUE, existed |-> FALSE, errKind |-> Nil, generation |-> generation,
+         files |-> files, scopes |-> scopes, definitions |-> definitions, dependencies |-> dependencies,
+         symbolsCount |-> symbolsCount, usesCount |-> usesCount, stringsCount |-> stringsCount,
+         semanticChanged |-> FALSE, affected |-> {}]
+    ELSE IF generation >= MaxGen THEN
+        [ok |-> FALSE, existed |-> TRUE, errKind |-> "ErrGen", generation |-> generation,
+         files |-> files, scopes |-> scopes, definitions |-> definitions, dependencies |-> dependencies,
+         symbolsCount |-> symbolsCount, usesCount |-> usesCount, stringsCount |-> stringsCount,
+         semanticChanged |-> FALSE, affected |-> {}]
     ELSE
         LET nextGen == generation + 1
             e == files[uri]
+            changed == e.data.present
+            aff == {uri} \cup (IF e.data.present THEN AffectedByData(dependencies, e.data.scope, e.data.facts) ELSE {})
             defsAfterForget == IF e.data.present THEN DelLinks(definitions, e.data.scope, uri, SymKeys(e.data.facts)) ELSE definitions
             depsAfterForget == IF e.data.present THEN DelLinks(dependencies, e.data.scope, uri, DepKeys(e.data.facts)) ELSE dependencies
             scAfterForget == IF e.data.present /\ e.data.scope # e.scope
@@ -284,15 +343,24 @@ Remove(uri) ==
             symsNext == IF e.data.present THEN symbolsCount - Len(e.data.facts.syms) ELSE symbolsCount
             usesNext == IF e.data.present THEN usesCount - UseCount(e.data.facts) ELSE usesCount
             strsNext == (IF e.data.present THEN stringsCount - e.data.bytes ELSE stringsCount) - (URILen[uri] + ScopeLen[e.scope])
-        IN /\ generation' = nextGen
-           /\ files' = MapDel(files, uri)
-           /\ definitions' = defsAfterForget
-           /\ dependencies' = depsAfterForget
-           /\ scopes' = scFinal
-           /\ symbolsCount' = symsNext
-           /\ usesCount' = usesNext
-           /\ stringsCount' = strsNext
-           /\ UNCHANGED changeErrFlag
+        IN [ok |-> TRUE, existed |-> TRUE, errKind |-> Nil, generation |-> nextGen,
+            files |-> MapDel(files, uri), scopes |-> scFinal,
+            definitions |-> defsAfterForget, dependencies |-> depsAfterForget,
+            symbolsCount |-> symsNext, usesCount |-> usesNext, stringsCount |-> strsNext,
+            semanticChanged |-> changed, affected |-> aff]
+
+Remove(uri) ==
+    LET res == EvalRemove(uri)
+    IN IF ~res.ok \/ ~res.existed THEN UNCHANGED vars
+       ELSE /\ generation' = res.generation
+            /\ files' = res.files
+            /\ definitions' = res.definitions
+            /\ dependencies' = res.dependencies
+            /\ scopes' = res.scopes
+            /\ symbolsCount' = res.symbolsCount
+            /\ usesCount' = res.usesCount
+            /\ stringsCount' = res.stringsCount
+            /\ UNCHANGED changeErrFlag
 
 Next ==
     \/ \E u \in URIs, sc \in Scopes, rev \in 0..MaxRev : Begin(u, sc, rev)

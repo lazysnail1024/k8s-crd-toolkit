@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strconv"
@@ -752,4 +753,213 @@ func TestPreparedConcurrent(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestCursorAllowsKeyBudgetParity(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name   string
+		schema string
+		key    string
+		works  []int
+	}{
+		{
+			name:   "direct-prop",
+			schema: `{"type":"object","properties":{"a":{"type":"string"}}}`,
+			key:    "a",
+			works:  []int{-1, 1, 2, 3},
+		},
+		{
+			name:   "ref-prop",
+			schema: `{"type":"object","properties":{"a":{"$ref":"#/$defs/s"}},"$defs":{"s":{"type":"string"}}}`,
+			key:    "a",
+			works:  []int{-1, 1, 2, 3, 4},
+		},
+		{
+			name:   "missing-key-closed",
+			schema: `{"type":"object","additionalProperties":false,"properties":{"a":{"type":"string"}}}`,
+			key:    "missing",
+			works:  []int{-1, 1, 2},
+		},
+		{
+			name:   "missing-key-open",
+			schema: `{"type":"object","properties":{"a":{"type":"string"}}}`,
+			key:    "missing",
+			works:  []int{-1, 1, 2},
+		},
+	}
+	doc := map[string]any{}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sch := compileFastSchema(t, tc.schema)
+			prep := Prepare(sch)
+			cur, err := prep.Root(ctx, doc, Limits{})
+			if err != nil {
+				t.Fatalf("prep.Root: %v", err)
+			}
+			for _, w := range tc.works {
+				lim := Limits{Work: w}
+				wantOK, wantErr := AllowsKey(ctx, sch, []string{tc.key}, doc, lim)
+				gotOK, gotErr := cur.AllowsKey(ctx, tc.key, lim)
+				if gotOK != wantOK || !errors.Is(gotErr, wantErr) {
+					t.Fatalf("Work=%d: cur.AllowsKey=(%v, %v), stateless AllowsKey=(%v, %v)", w, gotOK, gotErr, wantOK, wantErr)
+				}
+			}
+		})
+	}
+}
+
+func TestDifferentialPreparedVsStateless(t *testing.T) {
+	ctx := context.Background()
+	rng := rand.New(rand.NewPCG(2026, 7005))
+
+	schemas := []string{
+		`{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"enum":["A","B"]},"spec":{"type":"object","properties":{"name":{"type":"string"},"count":{"type":"integer"}}}}}`,
+		`{"anyOf":[{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"A"},"aOnly":{"type":"string"}}},{"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"const":"B"},"bOnly":{"type":"integer"}}}]}`,
+		`{"oneOf":[{"type":"object","properties":{"mode":{"const":"fast"},"x":{"type":"boolean"}}},{"anyOf":[{"type":"object","properties":{"mode":{"const":"slow"},"y":{"type":"string"}}},false]}]}`,
+		`{"type":"object","properties":{"arr":{"type":"array","prefixItems":[{"type":"string"}],"items":{"type":"object","additionalProperties":false,"properties":{"id":{"type":"integer"}}}},"ref":{"$ref":"#/$defs/node"}},"$defs":{"node":{"type":"object","properties":{"val":{"type":"string"},"next":{"$ref":"#/$defs/node"}}}}}`,
+		`{"allOf":[{"type":"object","required":["a"],"properties":{"a":{"type":"string"}}},{"type":"object","additionalProperties":false,"properties":{"a":{"type":"string"},"b":{"type":"integer"}}}]}`,
+		`{"type":"array","additionalProperties":false,"items":{"type":"object","properties":{"k":{"type":"string"}}}}`,
+	}
+	docs := []any{
+		map[string]any{"kind": "A", "spec": map[string]any{"name": "x"}},
+		map[string]any{"kind": "B", "bOnly": json.Number("1")},
+		map[string]any{"mode": "slow", "y": "ok"},
+		map[string]any{"arr": []any{"s0", map[string]any{"id": json.Number("1")}}, "ref": map[string]any{"val": "v"}},
+		map[string]any{"a": "hi", "b": json.Number("2")},
+		[]any{map[string]any{"k": "v"}},
+		map[string]any{},
+	}
+	paths := [][]string{
+		nil,
+		{"kind"},
+		{"spec"},
+		{"spec", "name"},
+		{"aOnly"},
+		{"bOnly"},
+		{"y"},
+		{"arr"},
+		{"arr", "0"},
+		{"arr", "1"},
+		{"arr", "1", "id"},
+		{"ref"},
+		{"ref", "next"},
+		{"a"},
+		{"b"},
+		{"missing"},
+		{"0"},
+		{"0", "k"},
+	}
+	candVals := []any{"A", "B", "fast", "slow", json.Number("1"), true, "x"}
+	keys := []string{"kind", "spec", "aOnly", "bOnly", "x", "y", "a", "b", "id", "val", "next", "missing", "0"}
+
+	lim := Limits{Work: 10000, Depth: 64}
+	for si, raw := range schemas {
+		sch := compileFastSchema(t, raw)
+		prep := Prepare(sch)
+		for di, doc := range docs {
+			rootCur, rerr := prep.Root(ctx, doc, lim)
+			if rerr != nil {
+				t.Fatalf("schema=%d doc=%d Root: %v", si, di, rerr)
+			}
+			for range 25 {
+				p := paths[rng.IntN(len(paths))]
+				// Compare Lookup
+				wRes, wErr := Lookup(ctx, sch, p, doc, lim)
+				gRes, gErr := prep.Lookup(ctx, p, doc, lim)
+				if (gErr == nil) != (wErr == nil) {
+					t.Fatalf("schema=%d doc=%d path=%v: Lookup err got=%v want=%v", si, di, p, gErr, wErr)
+				}
+				if wErr == nil {
+					if gRes.Complete != wRes.Complete || gRes.Ambiguous != wRes.Ambiguous || !reflect.DeepEqual(effectiveSchemaSet(gRes.Nodes), effectiveSchemaSet(wRes.Nodes)) {
+						t.Fatalf("schema=%d doc=%d path=%v: Lookup mismatch got=(comp=%v,amb=%v,n=%d) want=(comp=%v,amb=%v,n=%d)",
+							si, di, p, gRes.Complete, gRes.Ambiguous, len(gRes.Nodes), wRes.Complete, wRes.Ambiguous, len(wRes.Nodes))
+					}
+				}
+
+				// Walk cursor along p
+				cur := rootCur
+				curVal := doc
+				walkOK := true
+				for _, seg := range p {
+					if arr, isArr := curVal.([]any); isArr {
+						idx, err := strconv.Atoi(seg)
+						if err != nil {
+							walkOK = false
+							break
+						}
+						var cv any
+						if idx >= 0 && idx < len(arr) {
+							cv = arr[idx]
+						}
+						next, err := cur.StepItem(ctx, idx, cv, lim)
+						if err != nil {
+							walkOK = false
+							break
+						}
+						cur, curVal = next, cv
+					} else {
+						var cv any
+						if obj, ok := curVal.(map[string]any); ok {
+							cv = obj[seg]
+						}
+						next, err := cur.StepProperty(ctx, seg, cv, lim)
+						if err != nil {
+							walkOK = false
+							break
+						}
+						cur, curVal = next, cv
+					}
+				}
+				if !walkOK {
+					continue
+				}
+
+				// Compare cursor Nodes / Ambiguous with stateless Lookup
+				if wErr == nil {
+					if cur.Ambiguous() != wRes.Ambiguous || !reflect.DeepEqual(effectiveSchemaSet(cur.Nodes()), effectiveSchemaSet(wRes.Nodes)) {
+						t.Fatalf("schema=%d doc=%d path=%v: cursor Nodes/Amb mismatch got=(amb=%v,n=%d) want=(amb=%v,n=%d)",
+							si, di, p, cur.Ambiguous(), len(cur.Nodes()), wRes.Ambiguous, len(wRes.Nodes))
+					}
+				}
+
+				// Compare Type
+				wType, wTErr := Type(ctx, sch, p, doc, lim)
+				gType, gTErr := cur.Type(ctx, lim)
+				if (gTErr == nil) != (wTErr == nil) || (wTErr == nil && gType != wType) {
+					t.Fatalf("schema=%d doc=%d path=%v: Type got=(%q,%v) want=(%q,%v)", si, di, p, gType, gTErr, wType, wTErr)
+				}
+
+				// Compare Properties names/types/required/ambiguous
+				wProps, wAmb, wPErr := Properties(ctx, sch, p, doc, lim)
+				gProps, gPErr := cur.Properties(ctx, lim)
+				if (gPErr == nil) != (wPErr == nil) {
+					t.Fatalf("schema=%d doc=%d path=%v: Properties err got=%v want=%v", si, di, p, gPErr, wPErr)
+				}
+				if wPErr == nil {
+					if cur.Ambiguous() != wAmb {
+						t.Fatalf("schema=%d doc=%d path=%v: Properties amb got=%v want=%v", si, di, p, cur.Ambiguous(), wAmb)
+					}
+					if len(gProps) != len(wProps) {
+						t.Fatalf("schema=%d doc=%d path=%v: Properties len got=%d want=%d", si, di, p, len(gProps), len(wProps))
+					}
+					for j := range gProps {
+						if gProps[j].Name != wProps[j].Name || gProps[j].Type != wProps[j].Type || gProps[j].Required != wProps[j].Required {
+							t.Fatalf("schema=%d doc=%d path=%v prop[%d]: got=%+v want=%+v", si, di, p, j, gProps[j], wProps[j])
+						}
+					}
+				}
+
+				// Compare AllowsKey
+				k := keys[rng.IntN(len(keys))]
+				kp := append(slices.Clone(p), k)
+				wAK, wAKErr := AllowsKey(ctx, sch, kp, doc, lim)
+				gAK, gAKErr := cur.AllowsKey(ctx, k, lim)
+				if (gAKErr == nil) != (wAKErr == nil) || (wAKErr == nil && gAK != wAK) {
+					t.Fatalf("schema=%d doc=%d path=%v key=%q: AllowsKey got=(%v,%v) want=(%v,%v)", si, di, p, k, gAK, gAKErr, wAK, wAKErr)
+				}
+			}
+		}
+	}
+	_ = candVals
 }

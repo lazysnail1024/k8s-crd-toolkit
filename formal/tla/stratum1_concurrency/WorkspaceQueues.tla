@@ -136,65 +136,83 @@ Init ==
     /\ wTicket = [w \in Workers |-> NoTicket]
     /\ consecNonBg = 0
 
+\* Pure authoritative transition evaluators shared with trace/WorkQueueTraceValidate.tla via INSTANCE.
+
 \* Go: workspace/workqueue.go:L43-L73 Put(Job{u, p})
+EvalPut(u, p) ==
+    IF u \notin DOMAIN entries /\ Cardinality(DOMAIN entries) = OutCap THEN
+        [ok |-> FALSE, errKind |-> "ErrLimit", ready |-> ready, overflow |-> overflow,
+         readyCount |-> readyCount, waitingCount |-> waitingCount, entries |-> entries, wakeFull |-> wakeFull]
+    ELSE
+        LET baseEnt == IF u \in DOMAIN entries THEN entries
+                       ELSE MapPut(entries, u,
+                             [prio |-> p, waiting |-> FALSE, ready |-> FALSE,
+                              inLane |-> FALSE, retired |-> FALSE, run |-> 0])
+            e == baseEnt[u]
+        IN IF e.waiting /\ p >= e.prio THEN
+               [ok |-> TRUE, errKind |-> Nil, ready |-> ready, overflow |-> overflow,
+                readyCount |-> readyCount, waitingCount |-> waitingCount, entries |-> entries, wakeFull |-> wakeFull]
+           ELSE
+               LET s1 == IF e.inLane THEN Detach(u, ready, overflow, readyCount, baseEnt)
+                         ELSE [rdy |-> ready, ovf |-> overflow, rc |-> readyCount, ent |-> baseEnt]
+                   e1 == s1.ent[u]
+                   newWait == IF ~e1.waiting THEN waitingCount + 1 ELSE waitingCount
+                   ent2 == MapPut(s1.ent, u, [e1 EXCEPT !.waiting = TRUE, !.prio = p])
+                   s2 == IF e1.run = 0 THEN Place(u, FALSE, FALSE, s1.rdy, s1.ovf, s1.rc, ent2)
+                         ELSE [rdy |-> s1.rdy, ovf |-> s1.ovf, rc |-> s1.rc, ent |-> ent2]
+                   s3 == Refill(s2.rdy, s2.ovf, s2.rc, s2.ent, wakeFull)
+               IN [ok |-> TRUE, errKind |-> Nil, ready |-> s3.rdy, overflow |-> s3.ovf,
+                   readyCount |-> s3.rc, waitingCount |-> newWait, entries |-> s3.ent, wakeFull |-> s3.wake]
+
 Put(u, p) ==
     /\ nextRun < MaxRuns
-    /\ IF u \notin DOMAIN entries /\ Cardinality(DOMAIN entries) = OutCap THEN
-           UNCHANGED vars \* ErrLimit
-       ELSE
-           LET baseEnt == IF u \in DOMAIN entries THEN entries
-                          ELSE MapPut(entries, u,
-                                [prio |-> p, waiting |-> FALSE, ready |-> FALSE,
-                                 inLane |-> FALSE, retired |-> FALSE, run |-> 0])
-               e == baseEnt[u]
-           IN IF e.waiting /\ p >= e.prio THEN
-                  UNCHANGED vars
-              ELSE
-                  LET s1 == IF e.inLane THEN Detach(u, ready, overflow, readyCount, baseEnt)
-                            ELSE [rdy |-> ready, ovf |-> overflow, rc |-> readyCount, ent |-> baseEnt]
-                      e1 == s1.ent[u]
-                      newWait == IF ~e1.waiting THEN waitingCount + 1 ELSE waitingCount
-                      ent2 == MapPut(s1.ent, u, [e1 EXCEPT !.waiting = TRUE, !.prio = p])
-                      s2 == IF e1.run = 0 THEN Place(u, FALSE, FALSE, s1.rdy, s1.ovf, s1.rc, ent2)
-                            ELSE [rdy |-> s1.rdy, ovf |-> s1.ovf, rc |-> s1.rc, ent |-> ent2]
-                      s3 == Refill(s2.rdy, s2.ovf, s2.rc, s2.ent, wakeFull)
-                  IN /\ ready' = s3.rdy
-                     /\ overflow' = s3.ovf
-                     /\ readyCount' = s3.rc
-                     /\ entries' = s3.ent
-                     /\ waitingCount' = newWait
-                     /\ wakeFull' = s3.wake
-                     /\ UNCHANGED <<cursor, nextRun, wState, wTicket, consecNonBg>>
+    /\ LET res == EvalPut(u, p)
+       IN /\ ready' = res.ready
+          /\ overflow' = res.overflow
+          /\ readyCount' = res.readyCount
+          /\ entries' = res.entries
+          /\ waitingCount' = res.waitingCount
+          /\ wakeFull' = res.wakeFull
+          /\ UNCHANGED <<cursor, nextRun, wState, wTicket, consecNonBg>>
 
-\* Go: workspace/workqueue.go:L74-L93 Pop() called by worker w
+\* Go: workspace/workqueue.go:L74-L93 Pop()
+EvalPop(runNum) ==
+    LET sel == FindNextPrio(cursor, 0, ready, overflow)
+    IN IF ~sel.ok THEN
+           [ok |-> FALSE, uri |-> "", prio |-> Current, run |-> 0, bgAvail |-> FALSE,
+            cursor |-> cursor, ready |-> ready, overflow |-> overflow,
+            readyCount |-> readyCount, waitingCount |-> waitingCount, entries |-> entries, wakeFull |-> wakeFull]
+       ELSE
+           LET p == sel.prio
+               bgAvail == Len(ready[Background]) > 0 \/ Len(overflow[Background]) > 0
+               u == IF Len(ready[p]) > 0 THEN Head(ready[p]) ELSE Head(overflow[p])
+               s1 == Detach(u, ready, overflow, readyCount, entries)
+               ent2 == MapPut(s1.ent, u, [s1.ent[u] EXCEPT !.waiting = FALSE, !.run = runNum, !.retired = FALSE])
+               s2 == Refill(s1.rdy, s1.ovf, s1.rc, ent2, wakeFull)
+           IN [ok |-> TRUE, uri |-> u, prio |-> p, run |-> runNum, bgAvail |-> bgAvail,
+               cursor |-> sel.nextCur, ready |-> s2.rdy, overflow |-> s2.ovf,
+               readyCount |-> s2.rc, waitingCount |-> waitingCount - 1, entries |-> s2.ent, wakeFull |-> s2.wake]
+
 WorkerTryPop(w) ==
     /\ wState[w] = "try_pop"
-    /\ LET sel == FindNextPrio(cursor, 0, ready, overflow)
-       IN IF ~sel.ok THEN
-              \* No job right now -> worker goes to sleep waiting on <-Wake()
+    /\ LET res == EvalPop(nextRun + 1)
+       IN IF ~res.ok THEN
               /\ wState' = [wState EXCEPT ![w] = "sleeping"]
               /\ UNCHANGED <<cursor, nextRun, readyCount, waitingCount, ready, overflow,
                              entries, wakeFull, wTicket, consecNonBg>>
           ELSE
               /\ nextRun < MaxRuns
-              /\ LET p == sel.prio
-                     bgAvail == Len(ready[Background]) > 0 \/ Len(overflow[Background]) > 0
-                     u == IF Len(ready[p]) > 0 THEN Head(ready[p]) ELSE Head(overflow[p])
-                     s1 == Detach(u, ready, overflow, readyCount, entries)
-                     nRun == nextRun + 1
-                     ent2 == MapPut(s1.ent, u, [s1.ent[u] EXCEPT !.waiting = FALSE, !.run = nRun, !.retired = FALSE])
-                     s2 == Refill(s1.rdy, s1.ovf, s1.rc, ent2, wakeFull)
-                 IN /\ cursor' = sel.nextCur
-                    /\ nextRun' = nRun
-                    /\ ready' = s2.rdy
-                    /\ overflow' = s2.ovf
-                    /\ readyCount' = s2.rc
-                    /\ waitingCount' = waitingCount - 1
-                    /\ entries' = s2.ent
-                    /\ wakeFull' = s2.wake
-                    /\ wState' = [wState EXCEPT ![w] = "running"]
-                    /\ wTicket' = [wTicket EXCEPT ![w] = SomeTicket(u, p, nRun)]
-                    /\ consecNonBg' = IF ~bgAvail \/ p = Background THEN 0 ELSE consecNonBg + 1
+              /\ cursor' = res.cursor
+              /\ nextRun' = res.run
+              /\ ready' = res.ready
+              /\ overflow' = res.overflow
+              /\ readyCount' = res.readyCount
+              /\ waitingCount' = res.waitingCount
+              /\ entries' = res.entries
+              /\ wakeFull' = res.wakeFull
+              /\ wState' = [wState EXCEPT ![w] = "running"]
+              /\ wTicket' = [wTicket EXCEPT ![w] = SomeTicket(res.uri, res.prio, res.run)]
+              /\ consecNonBg' = IF ~res.bgAvail \/ res.prio = Background THEN 0 ELSE consecNonBg + 1
 
 \* Worker receives coalesced wake signal and loops back to try_pop
 WorkerWake(w) ==
@@ -206,45 +224,71 @@ WorkerWake(w) ==
                    entries, wTicket, consecNonBg>>
 
 \* Go: workspace/workqueue.go:L94-L111 Complete(ticket)
+EvalComplete(ownerOK, u, runNum) ==
+    LET valid == ownerOK /\ u \in DOMAIN entries /\ runNum # 0 /\ entries[u].run = runNum
+    IN IF ~valid THEN
+           [ok |-> FALSE, ready |-> ready, overflow |-> overflow,
+            readyCount |-> readyCount, entries |-> entries, wakeFull |-> wakeFull]
+       ELSE
+           LET e == entries[u]
+               accepted == ~e.retired
+               ent1 == MapPut(entries, u, [e EXCEPT !.run = 0, !.retired = FALSE])
+               s1 == IF e.waiting THEN Place(u, FALSE, FALSE, ready, overflow, readyCount, ent1)
+                     ELSE [rdy |-> ready, ovf |-> overflow, rc |-> readyCount, ent |-> MapDel(ent1, u)]
+               s2 == Refill(s1.rdy, s1.ovf, s1.rc, s1.ent, wakeFull)
+           IN [ok |-> accepted, ready |-> s2.rdy, overflow |-> s2.ovf,
+               readyCount |-> s2.rc, entries |-> s2.ent, wakeFull |-> s2.wake]
+
 WorkerComplete(w) ==
     /\ wState[w] = "running"
     /\ LET t == wTicket[w]
-           u == t.uri
-           e == entries[u]
-           \* Valid ownership check (guaranteed for active worker ticket)
-           ent1 == MapPut(entries, u, [e EXCEPT !.run = 0, !.retired = FALSE])
-           s1 == IF e.waiting THEN Place(u, FALSE, FALSE, ready, overflow, readyCount, ent1)
-                 ELSE [rdy |-> ready, ovf |-> overflow, rc |-> readyCount, ent |-> MapDel(ent1, u)]
-           s2 == Refill(s1.rdy, s1.ovf, s1.rc, s1.ent, wakeFull)
-       IN /\ ready' = s2.rdy
-          /\ overflow' = s2.ovf
-          /\ readyCount' = s2.rc
-          /\ entries' = s2.ent
-          /\ wakeFull' = s2.wake
+           res == EvalComplete(TRUE, t.uri, t.run)
+       IN /\ ready' = res.ready
+          /\ overflow' = res.overflow
+          /\ readyCount' = res.readyCount
+          /\ entries' = res.entries
+          /\ wakeFull' = res.wakeFull
           /\ wState' = [wState EXCEPT ![w] = "try_pop"]
           /\ wTicket' = [wTicket EXCEPT ![w] = NoTicket]
           /\ UNCHANGED <<cursor, nextRun, waitingCount, consecNonBg>>
 
 \* Go: workspace/workqueue.go:L112-L130 Remove(uri)
+EvalRemove(u) ==
+    IF u \notin DOMAIN entries THEN
+        [ready |-> ready, overflow |-> overflow, readyCount |-> readyCount,
+         waitingCount |-> waitingCount, entries |-> entries, wakeFull |-> wakeFull]
+    ELSE
+        LET e == entries[u]
+            s1 == IF e.inLane THEN Detach(u, ready, overflow, readyCount, entries)
+                  ELSE [rdy |-> ready, ovf |-> overflow, rc |-> readyCount, ent |-> entries]
+            newWait == IF e.waiting THEN waitingCount - 1 ELSE waitingCount
+            ent2 == IF e.run # 0
+                    THEN MapPut(s1.ent, u, [s1.ent[u] EXCEPT !.waiting = FALSE, !.retired = TRUE])
+                    ELSE MapDel(s1.ent, u)
+            s2 == Refill(s1.rdy, s1.ovf, s1.rc, ent2, wakeFull)
+        IN [ready |-> s2.rdy, overflow |-> s2.ovf, readyCount |-> s2.rc,
+            waitingCount |-> newWait, entries |-> s2.ent, wakeFull |-> s2.wake]
+
 Remove(u) ==
     /\ u \in DOMAIN entries
-    /\ LET e == entries[u]
-           s1 == IF e.inLane THEN Detach(u, ready, overflow, readyCount, entries)
-                 ELSE [rdy |-> ready, ovf |-> overflow, rc |-> readyCount, ent |-> entries]
-           newWait == IF e.waiting THEN waitingCount - 1 ELSE waitingCount
-           ent2 == IF e.run # 0
-                   THEN MapPut(s1.ent, u, [s1.ent[u] EXCEPT !.waiting = FALSE, !.retired = TRUE])
-                   ELSE MapDel(s1.ent, u)
-           s2 == Refill(s1.rdy, s1.ovf, s1.rc, ent2, wakeFull)
-       IN /\ ready' = s2.rdy
-          /\ overflow' = s2.ovf
-          /\ readyCount' = s2.rc
-          /\ waitingCount' = newWait
-          /\ entries' = s2.ent
-          /\ wakeFull' = s2.wake
+    /\ LET res == EvalRemove(u)
+       IN /\ ready' = res.ready
+          /\ overflow' = res.overflow
+          /\ readyCount' = res.readyCount
+          /\ waitingCount' = res.waitingCount
+          /\ entries' = res.entries
+          /\ wakeFull' = res.wakeFull
           /\ UNCHANGED <<cursor, nextRun, wState, wTicket, consecNonBg>>
 
+\* Terminal stutter ONLY after reaching the artificial MaxRuns bound and all workers finished running.
+\* Any deadlock while nextRun < MaxRuns or while any worker is running is caught by CheckDeadlock=true!
+BoundReached ==
+    /\ nextRun = MaxRuns
+    /\ \A w \in Workers : wState[w] # "running"
+    /\ UNCHANGED vars
+
 Next ==
+    \/ BoundReached
     \/ \E u \in URIs, p \in Priorities : Put(u, p)
     \/ \E u \in URIs : Remove(u)
     \/ \E w \in Workers : WorkerTryPop(w) \/ WorkerWake(w) \/ WorkerComplete(w)
@@ -255,6 +299,63 @@ Fairness ==
         WF_vars(WorkerTryPop(w)) /\ WF_vars(WorkerWake(w)) /\ WF_vars(WorkerComplete(w))
 
 Spec == Init /\ [][Next]_vars /\ Fairness
+
+\* ==================== CONTINUOUS MULTI-WORKER 3-LANE FAIRNESS SPEC ====================
+\* Exercises all 3 priority queues (Current, Related, Background) simultaneously across
+\* >= 3 URIs and multiple concurrent workers over unbounded 13-slot 8:4:1 round-robin
+\* cycles without a monotonic nextRun counter blowing up the state space.
+
+WorkerToken(w) == IF w = "w1" THEN 1 ELSE 2
+
+FairnessPrio(u) ==
+    CASE u = "u1" -> Current
+      [] u = "u2" -> Related
+      [] OTHER    -> Background
+
+FairnessPut(u, p) ==
+    LET res == EvalPut(u, p)
+    IN /\ ready' = res.ready
+       /\ overflow' = res.overflow
+       /\ readyCount' = res.readyCount
+       /\ entries' = res.entries
+       /\ waitingCount' = res.waitingCount
+       /\ wakeFull' = res.wakeFull
+       /\ UNCHANGED <<cursor, nextRun, wState, wTicket, consecNonBg>>
+
+FairnessWorkerTryPop(w) ==
+    /\ wState[w] = "try_pop"
+    /\ LET res == EvalPop(WorkerToken(w))
+       IN IF ~res.ok THEN
+              /\ wState' = [wState EXCEPT ![w] = "sleeping"]
+              /\ UNCHANGED <<cursor, nextRun, readyCount, waitingCount, ready, overflow,
+                             entries, wakeFull, wTicket, consecNonBg>>
+          ELSE
+              /\ cursor' = res.cursor
+              /\ ready' = res.ready
+              /\ overflow' = res.overflow
+              /\ readyCount' = res.readyCount
+              /\ waitingCount' = res.waitingCount
+              /\ entries' = res.entries
+              /\ wakeFull' = res.wakeFull
+              /\ wState' = [wState EXCEPT ![w] = "running"]
+              /\ wTicket' = [wTicket EXCEPT ![w] = SomeTicket(res.uri, res.prio, res.run)]
+              /\ consecNonBg' = IF ~res.bgAvail \/ res.prio = Background THEN 0 ELSE consecNonBg + 1
+              /\ UNCHANGED nextRun
+
+FairnessNext ==
+    \/ \E u \in URIs : FairnessPut(u, FairnessPrio(u))
+    \/ \E w \in Workers : FairnessWorkerTryPop(w) \/ WorkerWake(w) \/ WorkerComplete(w)
+
+FairnessWorkersWF ==
+    \A w \in Workers :
+        WF_vars(FairnessWorkerTryPop(w)) /\ WF_vars(WorkerWake(w)) /\ WF_vars(WorkerComplete(w))
+
+FairnessSpec == Init /\ [][FairnessNext]_vars /\ FairnessWorkersWF
+
+BackgroundEventuallyServed ==
+    []((Len(ready[Background]) > 0 \/ Len(overflow[Background]) > 0) ~>
+        ((Len(ready[Background]) = 0 /\ Len(overflow[Background]) = 0) \/
+         (\E w \in Workers : wState[w] = "running" /\ wTicket[w].prio = Background)))
 
 \* ==================== INVARIANTS & LIVENESS ====================
 

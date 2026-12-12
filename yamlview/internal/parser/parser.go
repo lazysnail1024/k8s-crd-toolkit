@@ -122,20 +122,20 @@ func (p *workerPool) Close() error {
 }
 
 func (p *workerPool) submit(ctx context.Context, job parseJob) error {
-	select {
-	case <-p.done:
-		return ErrClosed
-	default:
-	}
-	select {
-	case p.jobs <- job:
-		return nil
-	default:
-	}
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
+		return err
+	}
+	select {
+	case p.jobs <- job:
+		p.mu.Unlock()
+		return nil
+	default:
 	}
 	p.waiters++
 	if p.active < p.maxWorkers {
@@ -175,8 +175,26 @@ func (p *workerPool) runWorker() {
 
 	for {
 		select {
+		case <-p.done:
+			p.mu.Lock()
+			p.active--
+			p.mu.Unlock()
+			return
+		default:
+		}
+		select {
 		case job := <-p.jobs:
 			timer.Stop()
+			select {
+			case <-p.done:
+				job.call.closeParser()
+				job.result <- parseResult{nil, ErrClosed}
+				p.mu.Lock()
+				p.active--
+				p.mu.Unlock()
+				return
+			default:
+			}
 			tree, err := job.call.slice(&reused)
 			job.result <- parseResult{tree, err}
 			job = parseJob{}

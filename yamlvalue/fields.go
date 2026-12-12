@@ -120,6 +120,19 @@ func strictScalarFast(n *yamlv3.Node, allowFast bool) (any, error) {
 func strictScalar(n *yamlv3.Node) (any, error) {
 	return strictScalarFast(n, true)
 }
+func containsYAMLLineBreak(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if c == '\n' || c == '\r' {
+			return true
+		}
+		if c >= 0x80 {
+			return strings.ContainsAny(s[i:], "\n\r\u0085\u2028\u2029")
+		}
+	}
+	return false
+}
+
 func strictScalarSlow(n *yamlv3.Node) (any, error) {
 	if n.Style&yamlv3.TaggedStyle != 0 {
 		quoted, _ := json.Marshal(n.Value)
@@ -138,11 +151,11 @@ func strictScalarSlow(n *yamlv3.Node) (any, error) {
 		}
 		return value, nil
 	}
-	// An untagged plain scalar whose folded value contains a line break cannot
-	// match any YAML 1.1 non-string scalar (null, bool, int, float, timestamp);
-	// re-parsing it unquoted at column 0 would fold newlines or trigger YAML
-	// document/structure syntax (such as `---` or `- item`).
-	if strings.ContainsAny(n.Value, "\n\r") {
+	// An untagged plain scalar whose folded value contains a YAML 1.1 line break
+	// (\n, \r, \u0085, \u2028, \u2029) cannot match any YAML 1.1 non-string scalar
+	// (null, bool, int, float, timestamp); re-parsing it unquoted would fold line
+	// breaks or trigger YAML document/structure syntax (such as `---` or `- item`).
+	if containsYAMLLineBreak(n.Value) {
 		return n.Value, nil
 	}
 	// Wrap single-line plain scalars as a mapping value so document markers

@@ -3,6 +3,7 @@ package yamlvalue
 import (
 	"context"
 	"encoding/json"
+	"math/rand/v2"
 	"reflect"
 	"strings"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/lazysnail1024/k8s-crd-toolkit/source"
 	"github.com/lazysnail1024/k8s-crd-toolkit/yamlview"
+	yamlv3 "gopkg.in/yaml.v3"
 	"sigs.k8s.io/yaml"
 )
 
@@ -136,4 +138,134 @@ func FuzzFastProjectMatchesStrictYAML(f *testing.F) {
 			t.Fatalf("mismatch on %q (docRaw=%q):\n  got:  %s\n  want: %s", raw, docRaw, gb, wb)
 		}
 	})
+}
+
+func TestStrictScalarSlowUnicodeLineBreaks(t *testing.T) {
+	cases := []struct {
+		name string
+		val  string
+	}{
+		{"lf-split-mapping", "1\nx: 2"},
+		{"cr-split-mapping", "1\rx: 2"},
+		{"nel-split-mapping", "1\u0085x: 2"},
+		{"ls-split-mapping", "+a\u2028b: 1"},
+		{"ps-doc-marker", ".a\u2029---"},
+		{"ls-sequence-item", "0\u2028- item"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			node := &yamlv3.Node{Kind: yamlv3.ScalarNode, Tag: "!!str", Value: tc.val}
+			gotSlow, err := strictScalarSlow(node)
+			if err != nil {
+				t.Fatalf("strictScalarSlow(%q) failed: %v", tc.val, err)
+			}
+			if gotSlow != tc.val {
+				t.Fatalf("strictScalarSlow(%q) = %#v, want %q", tc.val, gotSlow, tc.val)
+			}
+			gotNoFast, err := strictScalarFast(node, false)
+			if err != nil || gotNoFast != tc.val {
+				t.Fatalf("strictScalarFast(%q, false) = (%#v, %v), want (%q, nil)", tc.val, gotNoFast, err, tc.val)
+			}
+			gotFast, err := strictScalarFast(node, true)
+			if err != nil || gotFast != tc.val {
+				t.Fatalf("strictScalarFast(%q, true) = (%#v, %v), want (%q, nil)", tc.val, gotFast, err, tc.val)
+			}
+		})
+	}
+}
+
+func TestDifferentialFastProjectVsSlowAndStrictYAML(t *testing.T) {
+	ctx := context.Background()
+	// 1. Differential test across scalar fast vs slow resolver on YAML 1.1 edge scalars.
+	scalarVals := []string{
+		"", "y", "Y", "yes", "Yes", "YES", "n", "N", "no", "No", "NO",
+		"on", "On", "ON", "off", "Off", "OFF", "true", "True", "TRUE",
+		"false", "False", "FALSE", "~", "null", "Null", "NULL",
+		"oN", "yEs", "nUlL", "0", "-0", "+0", "42", "-42", "+42",
+		"0755", "0x20", "0b101", "1_000", "3.14", ".inf", "-.inf", ".nan",
+		"2024-01-02", "-foo", "hello", "1\nx: 2", "1\u0085x: 2", "+a\u2028b: 1", ".a\u2029---",
+	}
+	for _, s := range scalarVals {
+		node := &yamlv3.Node{Kind: yamlv3.ScalarNode, Tag: "!!str", Value: s}
+		fastVal, fastErr := strictScalarFast(node, true)
+		slowVal, slowErr := strictScalarFast(node, false)
+		if (fastErr == nil) != (slowErr == nil) {
+			t.Fatalf("scalar %q: fastErr=%v slowErr=%v", s, fastErr, slowErr)
+		}
+		if fastErr == nil && !reflect.DeepEqual(fastVal, slowVal) {
+			t.Fatalf("scalar %q: fast=%#v != slow=%#v", s, fastVal, slowVal)
+		}
+	}
+
+	// 2. Differential test on 180 generated YAML documents comparing fastProjectFromView,
+	//    full Project, and sigs.k8s.io/yaml.YAMLToJSONStrict.
+	rng := rand.New(rand.NewPCG(2026, 7003))
+	keys := []string{"apiVersion", "kind", "name", "count", "enabled", "flag", "nested", "items", "'yes'", `"42"`}
+	vals := []string{
+		"yes", "no", "on", "off", "true", "false", "null", "~", "0", "-7", "12345",
+		"hello", `"quoted\nval"`, "'single''q'", "[1, true, null, -a]", "{k: v, cnt: 2}",
+		"3.14", "0755", "0x10", "2024-05-01",
+	}
+	fastHits := 0
+	for i := range 180 {
+		var sb strings.Builder
+		used := map[string]bool{}
+		if rng.IntN(3) == 0 {
+			sb.WriteString("---\n")
+		}
+		n := 1 + rng.IntN(5)
+		for range n {
+			k := keys[rng.IntN(len(keys))]
+			if used[k] {
+				continue
+			}
+			used[k] = true
+			if rng.IntN(4) == 0 {
+				sb.WriteString(k + ":\n  sub: " + vals[rng.IntN(len(vals))] + "\n")
+			} else {
+				sb.WriteString(k + ": " + vals[rng.IntN(len(vals))] + "\n")
+			}
+		}
+		raw := sb.String()
+		if raw == "" || raw == "---\n" {
+			raw = "name: ok\n"
+		}
+		snap, err := source.New("file:///diff_val.yaml", 1, raw)
+		if err != nil {
+			t.Fatalf("case %d: source.New: %v", i, err)
+		}
+		v, err := yamlview.Parse(ctx, snap)
+		if err != nil {
+			t.Fatalf("case %d: yamlview.Parse: %v", i, err)
+		}
+		doc := v.Documents()[0]
+		projRes, projErr := Project(ctx, snap, doc, Options{})
+		if projErr != nil {
+			t.Fatalf("case %d (%q): Project failed: %v", i, raw, projErr)
+		}
+		data, yerr := yaml.YAMLToJSONStrict([]byte(raw))
+		if yerr != nil {
+			t.Fatalf("case %d (%q): YAMLToJSONStrict failed: %v", i, raw, yerr)
+		}
+		want, derr := decodeJSONNumber(data)
+		if derr != nil {
+			t.Fatalf("case %d: decodeJSONNumber: %v", i, derr)
+		}
+		if !reflect.DeepEqual(projRes.Value, want) {
+			t.Fatalf("case %d (%q): Project=%#v != YAMLToJSONStrict=%#v", i, raw, projRes.Value, want)
+		}
+		fastVal, _, ok, ferr := projectFastForTest(ctx, raw)
+		if ferr != nil {
+			t.Fatalf("case %d: projectFastForTest err: %v", i, ferr)
+		}
+		if ok {
+			fastHits++
+			if !reflect.DeepEqual(fastVal, want) {
+				t.Fatalf("case %d (%q): fast=%#v != want=%#v", i, raw, fastVal, want)
+			}
+		}
+	}
+	if fastHits < 40 {
+		t.Fatalf("expected >= 40 fast projection hits, got %d/180", fastHits)
+	}
 }

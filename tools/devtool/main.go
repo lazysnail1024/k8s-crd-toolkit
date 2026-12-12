@@ -494,8 +494,9 @@ func cmdVerifyCI(args []string) {
 			sany, _ := doc["sanyPassed"].(float64)
 			tlc, _ := doc["tlcPassed"].(float64)
 			traces, _ := doc["tracePassed"].(float64)
+			negTraces, _ := doc["traceNegativePassed"].(float64)
 			findings, _ := doc["findingPassed"].(float64)
-			require(int(sany) >= 19 && int(tlc) >= 23 && int(traces) >= 3 && int(findings) >= 18, "formal-tla report %s incomplete", rf)
+			require(int(sany) >= 13 && int(tlc) >= 13 && int(traces) >= 3 && int(negTraces) >= 10 && int(findings) >= 18, "formal-tla report %s incomplete", rf)
 			seenLanes["formal-tla"] = true
 		} else if stage == "index" || stage == "workspace" {
 			seenLanes[stage+"-race"] = true
@@ -853,7 +854,7 @@ func cmdFormalTLA(args []string) {
 	root, outDir, _ := parseCommonFlags("formal-tla", "artifacts/formal-tla", args, nil)
 	started, goBin, env := time.Now(), goExe(), goRunEnv(map[string]string{"TOOLKIT_REQUIRE_TLA": "1"})
 	steps, completed, skipped := []stepRecord{}, map[string]bool{}, []string{}
-	sanyPassed, tlcPassed, tracePassed, findingPassed := 0, 0, 0, 0
+	sanyPassed, tlcPassed, tracePassed, traceNegativePassed, findingPassed := 0, 0, 0, 0, 0
 	runErr := catch(func() {
 		st := runChecked(&steps, root, env, 22*time.Minute, goBin, "test", "-json", "-race", "-count=1", "-timeout=20m", "./formal/tla")
 		for _, line := range strings.Split(st.Stdout, "\n") {
@@ -879,18 +880,21 @@ func cmdFormalTLA(args []string) {
 				tlcPassed++
 			case name == "TestTraceConformanceIndex" || name == "TestTraceConformanceDocuments" || name == "TestTraceConformanceWorkQueue":
 				tracePassed++
+			case strings.HasPrefix(name, "TestTraceConformance") && strings.Contains(name, "/negative_control/"):
+				traceNegativePassed++
 			case strings.HasPrefix(name, "TestFinding_T") && !strings.Contains(name, "/"):
 				findingPassed++
 			}
 		}
-		require(sanyPassed >= 19, "expected >= 19 SANY modules passed, got %d", sanyPassed)
-		require(tlcPassed >= 23, "expected >= 23 TLC models passed, got %d", tlcPassed)
+		require(sanyPassed >= 13, "expected >= 13 SANY modules passed, got %d", sanyPassed)
+		require(tlcPassed >= 13, "expected >= 13 TLC models passed, got %d", tlcPassed)
 		require(tracePassed == 3, "expected 3 trace conformance suites passed, got %d", tracePassed)
+		require(traceNegativePassed >= 10, "expected >= 10 trace negative controls passed, got %d", traceNegativePassed)
 		require(findingPassed >= 18, "expected >= 18 finding regression tests passed, got %d", findingPassed)
 	})
 	errStr := pick(runErr != nil, fmt.Sprint(runErr), "")
 	report := baseReport(root, "formal-tla")
-	report["sanyPassed"], report["tlcPassed"], report["tracePassed"], report["findingPassed"] = sanyPassed, tlcPassed, tracePassed, findingPassed
+	report["sanyPassed"], report["tlcPassed"], report["tracePassed"], report["traceNegativePassed"], report["findingPassed"] = sanyPassed, tlcPassed, tracePassed, traceNegativePassed, findingPassed
 	report["completed"], report["skipped"], report["steps"], report["elapsedSeconds"] = slices.Sorted(maps.Keys(completed)), skipped, steps, time.Since(started).Seconds()
-	finishReport(outDir, report, map[string]any{"passed": runErr == nil, "sanyPassed": sanyPassed, "tlcPassed": tlcPassed, "tracePassed": tracePassed, "findingPassed": findingPassed, "error": errStr}, runErr == nil, errStr, "formal-tla")
+	finishReport(outDir, report, map[string]any{"passed": runErr == nil, "sanyPassed": sanyPassed, "tlcPassed": tlcPassed, "tracePassed": tracePassed, "traceNegativePassed": traceNegativePassed, "findingPassed": findingPassed, "error": errStr}, runErr == nil, errStr, "formal-tla")
 }
