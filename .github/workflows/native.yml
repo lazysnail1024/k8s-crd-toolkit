@@ -314,7 +314,7 @@ jobs:
           cache_dir="${HOME}/.cache/k8s-crd-toolkit-tla"
           mkdir -p "$cache_dir"
           curl -fsSL --retry 3 -o "${cache_dir}/tla2tools.jar" \
-            "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+            "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
           curl -fsSL --retry 3 -o "${cache_dir}/CommunityModules-deps.jar" \
             "https://github.com/tlaplus/CommunityModules/releases/download/202612012002/CommunityModules-deps.jar"
           sha256sum -c <<EOF
