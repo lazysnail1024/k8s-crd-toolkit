@@ -38,19 +38,22 @@ VARIABLES
     knownPasses,         \* SUBSET PassID (including 0 and a foreign pass)
     \* Ghost protocol history (verifies protocol guarantees without tautology or oracle assumptions)
     observedInPass,      \* Map PassID -> SUBSET Files observed during that pass
-    supersededPasses,    \* SUBSET PassID superseded by a later StartScan
-    everFinishedFalse,   \* SUBSET PassID validly finished with complete = FALSE
+    supersededSnap,      \* Map PassID -> [active, complete] captured when superseded by StartScan
+    finishedOutcome,     \* Map PassID -> BOOLEAN first recorded complete value on FinishScan
+    finishCount,         \* Map PassID -> Nat number of FinishScan mutations on that pass
     soundComplete,       \* SUBSET PassID validly finished with complete = TRUE after sound enumeration
     protocolViolation,   \* TRUE iff SweepWithPass deleted under an unauthorized/superseded/observed pass
-    finishFlipViolation, \* TRUE iff Finish mutated an already-finished or superseded pass
     soundLiveDeleted     \* TRUE iff a sound complete pass deleted a currently live disk file
 
 vars == <<nextPassID, current, passes, diskAlive, registered, obs, openOverlay,
           scanPass, scanVisited, scanFailed, knownPasses, observedInPass,
-          supersededPasses, everFinishedFalse, soundComplete,
-          protocolViolation, finishFlipViolation, soundLiveDeleted>>
+          supersededSnap, finishedOutcome, finishCount, soundComplete,
+          protocolViolation, soundLiveDeleted>>
 
 ForeignPassID == MaxPasses + 1
+
+SupersededPasses == DOMAIN supersededSnap
+EverFinishedFalse == {p \in DOMAIN finishedOutcome : ~finishedOutcome[p]}
 
 \* Go: workspace/membership.go:L43-L51 pass.Missing(observed)
 IsMissing(passID, obsID) ==
@@ -79,11 +82,11 @@ Init ==
     /\ scanFailed = FALSE
     /\ knownPasses = {Nil, ForeignPassID}
     /\ observedInPass = [p \in {} |-> {}]
-    /\ supersededPasses = {}
-    /\ everFinishedFalse = {}
+    /\ supersededSnap = [p \in {} |-> [active |-> FALSE, complete |-> FALSE]]
+    /\ finishedOutcome = [p \in {} |-> FALSE]
+    /\ finishCount = [p \in {} |-> 0]
     /\ soundComplete = {}
     /\ protocolViolation = FALSE
-    /\ finishFlipViolation = FALSE
     /\ soundLiveDeleted = FALSE
 
 \* Go: workspace/membership.go:L18-L23 m.Start()
@@ -98,10 +101,14 @@ StartScan ==
           /\ scanFailed' = FALSE
           /\ knownPasses' = knownPasses \cup {pid}
           /\ observedInPass' = MapPut(observedInPass, pid, {})
-          /\ supersededPasses' = IF current # Nil THEN supersededPasses \cup {current} ELSE supersededPasses
+          /\ supersededSnap' = IF current # Nil /\ current \notin DOMAIN supersededSnap
+                               THEN MapPut(supersededSnap, current,
+                                           [active |-> passes[current].active,
+                                            complete |-> passes[current].complete])
+                               ELSE supersededSnap
           /\ UNCHANGED <<diskAlive, registered, obs, openOverlay,
-                         everFinishedFalse, soundComplete,
-                         protocolViolation, finishFlipViolation, soundLiveDeleted>>
+                         finishedOutcome, finishCount, soundComplete,
+                         protocolViolation, soundLiveDeleted>>
 
 \* Scanner visits one alive file and calls m.Observe() under consumer lock
 ScanObserveFile(f) ==
@@ -115,9 +122,9 @@ ScanObserveFile(f) ==
                          THEN MapPut(observedInPass, current, observedInPass[current] \cup {f})
                          ELSE observedInPass
     /\ UNCHANGED <<nextPassID, current, passes, diskAlive, openOverlay,
-                   scanPass, scanFailed, knownPasses, supersededPasses,
-                   everFinishedFalse, soundComplete,
-                   protocolViolation, finishFlipViolation, soundLiveDeleted>>
+                   scanPass, scanFailed, knownPasses, supersededSnap,
+                   finishedOutcome, finishCount, soundComplete,
+                   protocolViolation, soundLiveDeleted>>
 
 \* Scanner experiences an I/O error or cancellation
 ScanEncounterError ==
@@ -125,9 +132,9 @@ ScanEncounterError ==
     /\ ~scanFailed
     /\ scanFailed' = TRUE
     /\ UNCHANGED <<nextPassID, current, passes, diskAlive, registered, obs, openOverlay,
-                   scanPass, scanVisited, knownPasses, observedInPass, supersededPasses,
-                   everFinishedFalse, soundComplete,
-                   protocolViolation, finishFlipViolation, soundLiveDeleted>>
+                   scanPass, scanVisited, knownPasses, observedInPass, supersededSnap,
+                   finishedOutcome, finishCount, soundComplete,
+                   protocolViolation, soundLiveDeleted>>
 
 \* Go: workspace/membership.go:L34-L42 m.Finish(pass, complete)
 \* Notice: FinishScan does NOT assume diskAlive \subseteq scanVisited; callers may
@@ -148,14 +155,15 @@ FinishScan(pid, claimComplete) ==
                       /\ pid = scanPass
                       /\ ~scanFailed
                       /\ \A f \in diskAlive : (f \in scanVisited \/ f \in observedInPass[pid])
-                  alreadyDone == (pid \in everFinishedFalse) \/ (pid \in supersededPasses) \/ (pid \in soundComplete)
               IN /\ passes' = MapPut(passes, pid, [passes[pid] EXCEPT !.active = FALSE, !.complete = claimComplete])
                  /\ scanPass' = IF pid = scanPass THEN Nil ELSE scanPass
-                 /\ everFinishedFalse' = IF ~claimComplete THEN everFinishedFalse \cup {pid} ELSE everFinishedFalse
+                 /\ finishedOutcome' = IF pid \in DOMAIN finishedOutcome
+                                       THEN finishedOutcome
+                                       ELSE MapPut(finishedOutcome, pid, claimComplete)
+                 /\ finishCount' = MapPut(finishCount, pid, MapGetOr(finishCount, pid, 0) + 1)
                  /\ soundComplete' = IF isSound THEN soundComplete \cup {pid} ELSE soundComplete
-                 /\ finishFlipViolation' = (finishFlipViolation \/ alreadyDone)
                  /\ UNCHANGED <<nextPassID, current, diskAlive, registered, obs, openOverlay,
-                                scanVisited, scanFailed, knownPasses, observedInPass, supersededPasses,
+                                scanVisited, scanFailed, knownPasses, observedInPass, supersededSnap,
                                 protocolViolation, soundLiveDeleted>>
 
 \* Watcher observes disk creation/modification (even in already-scanned directory!) and calls Observe()
@@ -167,8 +175,8 @@ WatcherCreateOrTouch(f) ==
                          THEN MapPut(observedInPass, current, observedInPass[current] \cup {f})
                          ELSE observedInPass
     /\ UNCHANGED <<nextPassID, current, passes, openOverlay, scanPass, scanVisited,
-                   scanFailed, knownPasses, supersededPasses, everFinishedFalse,
-                   soundComplete, protocolViolation, finishFlipViolation, soundLiveDeleted>>
+                   scanFailed, knownPasses, supersededSnap, finishedOutcome, finishCount,
+                   soundComplete, protocolViolation, soundLiveDeleted>>
 
 \* Disk deletion (without watcher event yet - to be reconciled by a complete scan)
 DiskDelete(f) ==
@@ -176,16 +184,16 @@ DiskDelete(f) ==
     /\ diskAlive' = diskAlive \ {f}
     /\ UNCHANGED <<nextPassID, current, passes, registered, obs, openOverlay,
                    scanPass, scanVisited, scanFailed, knownPasses, observedInPass,
-                   supersededPasses, everFinishedFalse, soundComplete,
-                   protocolViolation, finishFlipViolation, soundLiveDeleted>>
+                   supersededSnap, finishedOutcome, finishCount, soundComplete,
+                   protocolViolation, soundLiveDeleted>>
 
 \* Open/Close overlay buffer
 ToggleOverlay(f) ==
     /\ openOverlay' = IF f \in openOverlay THEN openOverlay \ {f} ELSE openOverlay \cup {f}
     /\ UNCHANGED <<nextPassID, current, passes, diskAlive, registered, obs,
                    scanPass, scanVisited, scanFailed, knownPasses, observedInPass,
-                   supersededPasses, everFinishedFalse, soundComplete,
-                   protocolViolation, finishFlipViolation, soundLiveDeleted>>
+                   supersededSnap, finishedOutcome, finishCount, soundComplete,
+                   protocolViolation, soundLiveDeleted>>
 
 \* Sweeper tries to delete f using ANY known pass handle (zero, foreign, active, failed, superseded, or complete)
 SweepWithPass(pid, f) ==
@@ -196,8 +204,8 @@ SweepWithPass(pid, f) ==
            LET unauthorized ==
                    \/ pid = Nil
                    \/ pid = ForeignPassID
-                   \/ pid \in supersededPasses
-                   \/ pid \in everFinishedFalse
+                   \/ pid \in SupersededPasses
+                   \/ pid \in EverFinishedFalse
                    \/ (pid \in DOMAIN passes /\ passes[pid].active)
                    \/ (pid \in DOMAIN observedInPass /\ f \in observedInPass[pid])
            IN /\ registered' = registered \ {f}
@@ -205,7 +213,7 @@ SweepWithPass(pid, f) ==
               /\ soundLiveDeleted' = (soundLiveDeleted \/ (pid \in soundComplete /\ f \in diskAlive))
               /\ UNCHANGED <<nextPassID, current, passes, diskAlive, obs, openOverlay,
                              scanPass, scanVisited, scanFailed, knownPasses, observedInPass,
-                             supersededPasses, everFinishedFalse, soundComplete, finishFlipViolation>>
+                             supersededSnap, finishedOutcome, finishCount, soundComplete>>
        ELSE UNCHANGED vars
 
 Next ==
@@ -227,9 +235,41 @@ Spec == Init /\ [][Next]_vars
 \*    (by scanner or watcher) during that pass.
 ProtocolAuthorizationInv == ~protocolViolation
 
-\* 2. Finish single-consumption: Finish NEVER succeeds twice on the same pass or
-\*    flips an incomplete/superseded pass into complete.
-FinishSingleUseInv == ~finishFlipViolation
+\* 2. Finish single-consumption and pass history immutability (explicit state-history invariant):
+\*    - Every finished self pass remains inactive (~active), keeps its first recorded
+\*      complete outcome forever, and was finished at most once (finishCount[pid] = 1).
+\*    - Every inactive self pass has an explicit recorded finish outcome matching passes[pid].complete.
+\*    - Every superseded pass is no longer current, preserves its exact [active, complete]
+\*      snapshot captured upon supersession, and cannot be finished after supersession.
+\*    - The foreign pass is never finished or mutated.
+FinishSingleUseInv ==
+    /\ \A pid \in DOMAIN finishedOutcome :
+           /\ pid \in DOMAIN passes
+           /\ passes[pid].owner = OwnerSelf
+           /\ ~passes[pid].active
+           /\ passes[pid].complete = finishedOutcome[pid]
+           /\ pid \in DOMAIN finishCount
+           /\ finishCount[pid] = 1
+    /\ \A pid \in DOMAIN finishCount :
+           /\ pid \in DOMAIN finishedOutcome
+           /\ finishCount[pid] = 1
+    /\ \A pid \in DOMAIN passes :
+           (passes[pid].owner = OwnerSelf /\ ~passes[pid].active) =>
+               /\ pid \in DOMAIN finishedOutcome
+               /\ passes[pid].complete = finishedOutcome[pid]
+    /\ \A pid \in DOMAIN supersededSnap :
+           /\ pid \in DOMAIN passes
+           /\ passes[pid].owner = OwnerSelf
+           /\ pid # current
+           /\ passes[pid].active = supersededSnap[pid].active
+           /\ passes[pid].complete = supersededSnap[pid].complete
+           /\ supersededSnap[pid].active =>
+                  (pid \notin DOMAIN finishedOutcome /\ pid \notin DOMAIN finishCount /\ ~passes[pid].complete)
+           /\ ~supersededSnap[pid].active =>
+                  (pid \in DOMAIN finishedOutcome /\ finishedOutcome[pid] = supersededSnap[pid].complete)
+    /\ ForeignPassID \notin DOMAIN finishedOutcome
+    /\ ForeignPassID \notin DOMAIN finishCount
+    /\ passes[ForeignPassID] = [owner |-> OwnerForeign, active |-> FALSE, complete |-> TRUE]
 
 \* 3. Sound-scan live-file preservation: whenever a pass genuinely covered live files
 \*    via scan enumeration or concurrent watcher Observe(), sweeping NEVER deletes a live file.
@@ -240,5 +280,16 @@ SoundScanNoLiveDeletionInv == ~soundLiveDeleted
 CurrentObservationSafeInv ==
     \A f \in Files :
         (current # Nil /\ f \in observedInPass[current]) => (IsSeen(obs[f]) /\ ~IsMissing(current, obs[f]))
+
+\* ==================== ACTION PROPERTIES ====================
+
+\* 5. Step-level immutability: once a pass is inactive (~active) or superseded,
+\*    neither its active flag nor its complete outcome can ever change.
+FinishedAndSupersededImmutable ==
+    [][\A pid \in DOMAIN passes :
+        (~passes[pid].active \/ pid \in DOMAIN supersededSnap) =>
+            /\ pid \in DOMAIN passes'
+            /\ passes'[pid].active = passes[pid].active
+            /\ passes'[pid].complete = passes[pid].complete]_vars
 
 =============================================================================

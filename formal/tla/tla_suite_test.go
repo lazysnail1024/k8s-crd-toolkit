@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,6 +49,9 @@ func TestSANYAllModules(t *testing.T) {
 			out, err := tc.RunSANY(ctx, rel)
 			if err != nil {
 				t.Fatalf("SANY failed on %s: %v\n%s", rel, err, out)
+			}
+			if strings.Contains(out, "Warning:") || strings.Contains(out, "*** Warnings:") {
+				t.Fatalf("SANY emitted unexpected warning on %s:\n%s", rel, out)
 			}
 		})
 	}
@@ -184,8 +188,12 @@ func TestTLCModelSuite(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RunTLC harness error: %v", err)
 			}
-			t.Logf("%s: passed=%v checkDeadlock=%v states=%d distinct=%d violated=%q duration=%s",
-				tcCase.name, res.Passed, tcCase.checkDeadlock, res.StatesGenerated, res.DistinctStates, res.ViolatedInvariant, res.Duration.Round(time.Millisecond))
+			t.Logf("%s: passed=%v checkDeadlock=%v states=%d distinct=%d violated=%q warnings=%d duration=%s",
+				tcCase.name, res.Passed, tcCase.checkDeadlock, res.StatesGenerated, res.DistinctStates, res.ViolatedInvariant, len(res.Warnings), res.Duration.Round(time.Millisecond))
+			if len(res.Warnings) > 0 {
+				t.Fatalf("unexpected TLC warnings for %s (%d): %v\n%s",
+					tcCase.name, len(res.Warnings), res.Warnings, res.Output)
+			}
 			if tcCase.expectPass && !res.Passed {
 				t.Fatalf("expected PASS for %s, got exit=%d deadlock=%v inv=%q prop=%q\n%s",
 					tcCase.name, res.ExitCode, res.Deadlock, res.ViolatedInvariant, res.ViolatedProperty, res.Output)
@@ -209,5 +217,54 @@ func TestRunTLCRequiresExplicitDeadlockReason(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected RunTLC to reject CheckDeadlock=false without DeadlockSkipReason")
+	}
+}
+
+func TestRunTLCFailsOnWarning(t *testing.T) {
+	tc := requireToolchain(t)
+	tmp := t.TempDir()
+	specPath := filepath.Join(tmp, "WarnFixture.tla")
+	cfgPath := filepath.Join(tmp, "WarnFixture.cfg")
+	specSrc := strings.Join([]string{
+		"---- MODULE WarnFixture ----",
+		"EXTENDS TLC",
+		"CONSTANTS S",
+		"VARIABLE x",
+		"Sym == Permutations(S)",
+		"Init == x \\in S",
+		"Next == x' = x",
+		"Spec == Init /\\ [][Next]_x",
+		"Liveness == <>(x \\in S)",
+		"====",
+	}, "\n") + "\n"
+	cfgSrc := strings.Join([]string{
+		"SPECIFICATION Spec",
+		"CONSTANTS S = {a, b}",
+		"SYMMETRY Sym",
+		"PROPERTIES Liveness",
+	}, "\n") + "\n"
+	if err := os.WriteFile(specPath, []byte(specSrc), 0o644); err != nil {
+		t.Fatalf("write fixture spec: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, []byte(cfgSrc), 0o644); err != nil {
+		t.Fatalf("write fixture cfg: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	res, err := tc.RunTLC(ctx, specPath, cfgPath, tla.TLCOptions{
+		CheckDeadlock: true,
+		Workers:       "1",
+	})
+	if err != nil {
+		t.Fatalf("RunTLC harness error: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("expected WarnFixture TLC process to exit 0 with warnings, got exit=%d:\n%s", res.ExitCode, res.Output)
+	}
+	if len(res.Warnings) == 0 {
+		t.Fatalf("expected TLC warning when symmetry is combined with liveness, got none:\n%s", res.Output)
+	}
+	if res.Passed {
+		t.Fatalf("expected RunTLC to mark Passed=false when TLC emits warnings (%v)", res.Warnings)
 	}
 }

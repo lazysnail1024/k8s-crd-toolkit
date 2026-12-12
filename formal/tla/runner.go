@@ -38,6 +38,7 @@ type TLCResult struct {
 	ViolatedInvariant string
 	ViolatedProperty  string
 	Deadlock          bool
+	Warnings          []string
 	TracePath         string
 	TraceRaw          []byte
 	Output            string
@@ -211,7 +212,6 @@ func (tc Toolchain) RunTLC(ctx context.Context, specPath, cfgPath string, opts T
 		"-cp", tc.classpath(),
 		"tlc2.TLC",
 		"-cleanup",
-		"-nowarning",
 		"-noGenerateSpecTE",
 		"-workers", workers,
 		"-metadir", metaDir,
@@ -237,10 +237,12 @@ func (tc Toolchain) RunTLC(ctx context.Context, specPath, cfgPath string, opts T
 	cmd.Stderr = &out
 	runErr := cmd.Run()
 
+	warnings := extractTLCWarnings(out.String())
 	res := TLCResult{
 		SpecPath:  absSpec,
 		CfgPath:   absCfg,
-		Passed:    runErr == nil,
+		Passed:    runErr == nil && len(warnings) == 0,
+		Warnings:  warnings,
 		Output:    out.String(),
 		Duration:  time.Since(started),
 		TracePath: traceFile,
@@ -273,6 +275,17 @@ func (tc Toolchain) RunTLC(ctx context.Context, specPath, cfgPath string, opts T
 		res.TraceRaw = b
 	}
 	return res, nil
+}
+
+func extractTLCWarnings(output string) []string {
+	var warnings []string
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.Contains(trimmed, "Warning:") || strings.Contains(trimmed, "*** Warnings:") {
+			warnings = append(warnings, trimmed)
+		}
+	}
+	return warnings
 }
 
 // ParseTraceStates extracts the JSON trace state array written by TLC -dumpTrace json.
