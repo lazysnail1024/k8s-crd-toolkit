@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -65,6 +66,9 @@ func runTraceValidator(t *testing.T, tc tla.Toolchain, spec, cfg string, records
 	})
 	if err != nil {
 		t.Fatalf("RunTLC %s: %v", spec, err)
+	}
+	if len(res.Warnings) > 0 {
+		t.Fatalf("RunTLC %s emitted unexpected TLC warnings (%d): %v\n%s", spec, len(res.Warnings), res.Warnings, res.Output)
 	}
 	return res
 }
@@ -212,6 +216,13 @@ type indexTraceHarness struct {
 	lim         index.Limits
 	maxGen      int
 
+	// linMu serializes only the test harness's write+snapshot step so that
+	// multi-worker Go executions record a deterministic linearization order
+	// and consistent internal-counter snapshots for TLC trace replay without
+	// adding instrumentation hooks to production packages. Background readers
+	// in concurrent_linearized do NOT acquire linMu, and unserialized
+	// multi-writer write-write races are covered under -race by the sibling
+	// concurrent_race_stress subtest.
 	linMu      sync.Mutex
 	revs       map[source.URI]source.Revision
 	allTickets []index.Ticket
@@ -495,9 +506,330 @@ func (h *indexTraceHarness) doStep(rng *rand.Rand, workerID int) {
 	}
 }
 
+func assertSortedUniqueURIs(t *testing.T, uris []source.URI) {
+	t.Helper()
+	for i := 1; i < len(uris); i++ {
+		if uris[i-1] >= uris[i] {
+			t.Errorf("Affected URIs not strictly sorted/unique: %v", uris)
+			return
+		}
+	}
+}
+
+func runIndexConcurrentRaceStress(t *testing.T, lim index.Limits) {
+	t.Helper()
+	idx, err := index.New(lim)
+	if err != nil {
+		t.Fatalf("index.New: %v", err)
+	}
+	fIdx, err := index.New(index.Limits{Files: 2, Symbols: 4, References: 4, Bytes: 256})
+	if err != nil {
+		t.Fatalf("foreign index.New: %v", err)
+	}
+	foreignTick, err := fIdx.Begin("u1", "s1", 1)
+	if err != nil {
+		t.Fatalf("foreign Begin: %v", err)
+	}
+
+	uris := []source.URI{"u1", "u2", "u3", "u4"}
+	scopes := []index.Scope{"s1", "s2", "s3"}
+	uriRevs := make([]atomic.Uint64, len(uris))
+
+	// Shared ticket ring buffer for cross-goroutine Commit/Reuse contention.
+	// poolMu guards ONLY the test slice and is NEVER held across any idx.* call.
+	var poolMu sync.Mutex
+	ticketPool := make([]index.Ticket, 0, 64)
+	pushTicket := func(tk index.Ticket) {
+		poolMu.Lock()
+		if len(ticketPool) < 64 {
+			ticketPool = append(ticketPool, tk)
+		} else {
+			_, _, serial := indexTicketInfo(tk, idx)
+			ticketPool[serial%len(ticketPool)] = tk
+		}
+		poolMu.Unlock()
+	}
+	pickTicket := func(rng *rand.Rand) (index.Ticket, bool) {
+		poolMu.Lock()
+		defer poolMu.Unlock()
+		if len(ticketPool) == 0 {
+			return index.Ticket{}, false
+		}
+		return ticketPool[rng.IntN(len(ticketPool))], true
+	}
+
+	const numWriters = 8
+	const opsPerWriter = 250
+	genPerWorker := make([][]uint64, numWriters)
+
+	start := make(chan struct{})
+	stopReads := make(chan struct{})
+	readerCtx, cancelReaders := context.WithCancel(context.Background())
+	defer cancelReaders()
+
+	var readerWG sync.WaitGroup
+	for rid := range 2 {
+		readerWG.Add(1)
+		go func(id int) {
+			defer readerWG.Done()
+			<-start
+			rng := rand.New(rand.NewPCG(uint64(900+id), uint64(9001+id)))
+			for {
+				select {
+				case <-stopReads:
+					return
+				default:
+					u := uris[rng.IntN(len(uris))]
+					sc := scopes[rng.IntN(len(scopes))]
+					_, _, _ = idx.GetFile(u)
+					_, _ = idx.Definitions(sc, "k1")
+					_, _ = idx.References(sc, "k2")
+					_, _ = idx.Dependents(sc, "k1")
+					_, _ = idx.Symbols(sc, "", 4)
+					if _, qerr := idx.SymbolsWithPrefixContext(readerCtx, sc, "k", "", 4, 32); qerr != nil &&
+						!errors.Is(qerr, index.ErrQueryChanged) &&
+						!errors.Is(qerr, index.ErrQueryBudget) &&
+						!errors.Is(qerr, context.Canceled) {
+						t.Errorf("SymbolsWithPrefixContext unexpected error: %v", qerr)
+						return
+					}
+				}
+			}
+		}(rid)
+	}
+
+	var writerWG sync.WaitGroup
+	for wid := range numWriters {
+		writerWG.Add(1)
+		go func(id int) {
+			defer writerWG.Done()
+			<-start
+			rng := rand.New(rand.NewPCG(uint64(1100+id), uint64(15001+id)))
+			localGens := make([]uint64, 0, opsPerWriter)
+			var lastOwn index.Ticket
+			var hasOwn bool
+
+			for range opsPerWriter {
+				ui := rng.IntN(len(uris))
+				u := uris[ui]
+				sc := scopes[rng.IntN(len(scopes))]
+
+				switch rng.IntN(4) {
+				case 0: // Begin (no external lock)
+					var rev source.Revision
+					switch rng.IntN(5) {
+					case 0:
+						rev = source.Revision(uriRevs[ui].Add(1))
+					case 1:
+						rev = 0 // intentionally trigger ErrStaleTicket when rev > 0
+					default:
+						rev = source.Revision(uriRevs[ui].Load())
+					}
+					tick, berr := idx.Begin(u, sc, rev)
+					if berr == nil {
+						lastOwn, hasOwn = tick, true
+						pushTicket(tick)
+						_, _, serial := indexTicketInfo(tick, idx)
+						if serial <= 0 {
+							t.Errorf("writer %d: Begin returned non-positive serial %d", id, serial)
+						} else {
+							localGens = append(localGens, uint64(serial))
+						}
+					} else if !errors.Is(berr, index.ErrStaleTicket) && !errors.Is(berr, index.ErrLimit) {
+						t.Errorf("writer %d: unexpected Begin error: %v", id, berr)
+					}
+
+				case 1: // Commit (no external lock)
+					var tick index.Ticket
+					expectStale := false
+					switch rng.IntN(10) {
+					case 0:
+						tick = foreignTick
+						expectStale = true
+					case 1:
+						tick = index.Ticket{}
+						expectStale = true
+					case 2, 3, 4:
+						if hasOwn {
+							tick = lastOwn
+						} else if pt, ok := pickTicket(rng); ok {
+							tick = pt
+						} else {
+							expectStale = true
+						}
+					default:
+						if pt, ok := pickTicket(rng); ok {
+							tick = pt
+						} else {
+							expectStale = true
+						}
+					}
+					var facts index.Facts
+					expectFail := expectStale
+					switch rng.IntN(6) {
+					case 0:
+						facts = index.Facts{}
+					case 1:
+						facts = index.Facts{
+							Symbols:      []index.Symbol{{ID: "id1", Key: "k1", Name: "n", Kind: "k", Span: source.Span{Start: 0, End: 1}, Selection: source.Span{Start: 0, End: 1}}},
+							References:   []index.Reference{{Target: "k2", Span: source.Span{Start: 0, End: 1}}},
+							Dependencies: []index.Key{"k2"},
+						}
+					case 2:
+						facts = index.Facts{
+							Symbols:      []index.Symbol{{ID: "id1", Key: "k1", Name: "n", Kind: "k", Span: source.Span{Start: 5, End: 6}, Selection: source.Span{Start: 5, End: 6}}},
+							References:   []index.Reference{{Target: "k2", Span: source.Span{Start: 2, End: 3}}},
+							Dependencies: []index.Key{"k2"},
+						}
+					case 3:
+						facts = index.Facts{
+							SemanticDigest: [32]byte{1},
+							Symbols:        []index.Symbol{{ID: "id2", Key: "k2", Name: "m", Kind: "k", Span: source.Span{Start: 0, End: 2}, Selection: source.Span{Start: 0, End: 2}}},
+							References:     []index.Reference{{Target: "k1", Span: source.Span{Start: 0, End: 1}}},
+							Dependencies:   []index.Key{"k1"},
+						}
+					case 4:
+						expectFail = true
+						facts = index.Facts{
+							Symbols: []index.Symbol{
+								{ID: "id1", Key: "k1", Name: strings.Repeat("x", 40), Kind: "k", Span: source.Span{Start: 0, End: 1}, Selection: source.Span{Start: 0, End: 1}},
+								{ID: "id2", Key: "k2", Name: strings.Repeat("y", 40), Kind: "k", Span: source.Span{Start: 0, End: 1}, Selection: source.Span{Start: 0, End: 1}},
+								{ID: "id3", Key: "k3", Name: strings.Repeat("z", 40), Kind: "k", Span: source.Span{Start: 0, End: 1}, Selection: source.Span{Start: 0, End: 1}},
+							},
+						}
+					case 5:
+						expectFail = true
+						facts = index.Facts{
+							Symbols: []index.Symbol{{ID: "id1", Key: "", Name: "bad", Kind: "k", Span: source.Span{Start: 0, End: 1}, Selection: source.Span{Start: 0, End: 1}}},
+						}
+					}
+					chg, cerr := idx.Commit(tick, facts)
+					if expectStale && !errors.Is(cerr, index.ErrStaleTicket) {
+						t.Errorf("writer %d: foreign/zero Commit got %v, want ErrStaleTicket", id, cerr)
+					}
+					if expectFail && cerr == nil {
+						t.Errorf("writer %d: expected Commit failure on invalid/over-limit/stale input", id)
+					}
+					if cerr == nil {
+						if chg.Generation == 0 {
+							t.Errorf("writer %d: successful Commit returned generation 0", id)
+						}
+						assertSortedUniqueURIs(t, chg.Affected)
+						localGens = append(localGens, chg.Generation)
+					} else if !expectFail && !errors.Is(cerr, index.ErrStaleTicket) && !errors.Is(cerr, index.ErrLimit) {
+						t.Errorf("writer %d: unexpected Commit error: %v", id, cerr)
+					}
+
+				case 2: // Reuse (no external lock)
+					var tick index.Ticket
+					expectStale := false
+					switch rng.IntN(8) {
+					case 0:
+						tick = foreignTick
+						expectStale = true
+					case 1:
+						tick = index.Ticket{}
+						expectStale = true
+					case 2, 3, 4:
+						if hasOwn {
+							tick = lastOwn
+						} else if pt, ok := pickTicket(rng); ok {
+							tick = pt
+						} else {
+							expectStale = true
+						}
+					default:
+						if pt, ok := pickTicket(rng); ok {
+							tick = pt
+						} else {
+							expectStale = true
+						}
+					}
+					chg, rerr := idx.Reuse(tick)
+					if expectStale && !errors.Is(rerr, index.ErrStaleTicket) {
+						t.Errorf("writer %d: foreign/zero Reuse got %v, want ErrStaleTicket", id, rerr)
+					}
+					if rerr == nil {
+						if chg.Generation == 0 || len(chg.Affected) != 1 || chg.SemanticChanged {
+							t.Errorf("writer %d: unexpected Reuse change: %+v", id, chg)
+						}
+						localGens = append(localGens, chg.Generation)
+					} else if !errors.Is(rerr, index.ErrStaleTicket) && !errors.Is(rerr, index.ErrNoPrevious) {
+						t.Errorf("writer %d: unexpected Reuse error: %v", id, rerr)
+					}
+
+				case 3: // Remove (no external lock)
+					chg, rerr := idx.Remove(u)
+					if rerr != nil {
+						t.Errorf("writer %d: Remove(%s) failed: %v", id, u, rerr)
+					} else if len(chg.Affected) > 0 {
+						if chg.Generation == 0 {
+							t.Errorf("writer %d: non-empty Remove returned generation 0", id)
+						}
+						assertSortedUniqueURIs(t, chg.Affected)
+						localGens = append(localGens, chg.Generation)
+					}
+				}
+			}
+			genPerWorker[id] = localGens
+		}(wid)
+	}
+
+	close(start)
+	writerWG.Wait()
+	cancelReaders()
+	close(stopReads)
+	readerWG.Wait()
+
+	// Verify strict uniqueness of every generation emitted across all unserialized writers.
+	seenGen := make(map[uint64]struct{}, numWriters*opsPerWriter)
+	for wid, gens := range genPerWorker {
+		for _, g := range gens {
+			if _, dup := seenGen[g]; dup {
+				t.Fatalf("duplicate index generation %d emitted under concurrent writers (worker %d)", g, wid)
+			}
+			seenGen[g] = struct{}{}
+		}
+	}
+
+	// Verify quiescent bounds and full accounting drain back to zero.
+	fileCount := 0
+	for _, u := range uris {
+		if _, ok, _ := idx.GetFile(u); ok {
+			fileCount++
+		}
+	}
+	syms, uses, strs := indexInternalCounters(idx)
+	if fileCount < 0 || fileCount > lim.Files || syms < 0 || syms > lim.Symbols || uses < 0 || uses > lim.References || strs < 0 || strs > lim.Bytes {
+		t.Fatalf("post-stress index bounds violated: files=%d syms=%d uses=%d strs=%d limits=%+v", fileCount, syms, uses, strs, lim)
+	}
+	for _, u := range uris {
+		if _, rerr := idx.Remove(u); rerr != nil {
+			t.Fatalf("quiescent drain Remove(%s): %v", u, rerr)
+		}
+	}
+	syms, uses, strs = indexInternalCounters(idx)
+	if syms != 0 || uses != 0 || strs != 0 {
+		t.Fatalf("post-drain index counters leaked: syms=%d uses=%d strs=%d", syms, uses, strs)
+	}
+	for _, sc := range scopes {
+		if _, st := idx.Definitions(sc, "k1"); st.Pending != 0 {
+			t.Fatalf("post-drain scope %s still has pending=%d", sc, st.Pending)
+		}
+	}
+	t.Logf("Index concurrent_race_stress (%d unserialized writers + 2 readers): %d unique generations, clean drain", numWriters, len(seenGen))
+}
+
 func TestTraceConformanceIndex(t *testing.T) {
-	tc := requireToolchain(t)
 	lim := index.Limits{Files: 3, Symbols: 6, References: 8, Bytes: 96}
+
+	// True unserialized multi-writer + multi-reader stress under -race (no external lock).
+	// Runs even when the external TLA+ toolchain is unavailable.
+	t.Run("concurrent_race_stress", func(t *testing.T) {
+		runIndexConcurrentRaceStress(t, lim)
+	})
+
+	tc := requireToolchain(t)
 
 	var goodTrace []map[string]any
 	t.Run("single_threaded", func(t *testing.T) {
@@ -514,6 +846,10 @@ func TestTraceConformanceIndex(t *testing.T) {
 		t.Logf("IndexTraceValidate single_threaded conformed across %d ops (%d TLC states)", len(h.trace)-1, res.DistinctStates)
 	})
 
+	// Multi-worker linearized trace check: h.linMu fixes the write linearization
+	// order across 4 worker goroutines so TLC can replay exact post-op snapshots
+	// without production trace hooks; the background reader runs without h.linMu.
+	// Unserialized write-write contention is covered by concurrent_race_stress.
 	t.Run("concurrent_linearized", func(t *testing.T) {
 		h := newIndexTraceHarness(t, lim)
 		stopReads := make(chan struct{})
@@ -658,6 +994,13 @@ type docsTraceHarness struct {
 	lim         workspace.DocumentLimits
 	maxSerial   int
 
+	// linMu serializes only the test harness's write+snapshot step so that
+	// multi-worker Go executions record a deterministic linearization order
+	// and consistent internal serial/OpenBytes snapshots for TLC trace replay
+	// without adding instrumentation hooks to production packages. Background
+	// readers in concurrent_linearized do NOT acquire linMu, and unserialized
+	// multi-writer write-write races are covered under -race by the sibling
+	// concurrent_race_stress subtest.
 	linMu       sync.Mutex
 	readTickets []workspace.ReadTicket
 	trace       []map[string]any
@@ -916,9 +1259,285 @@ func (h *docsTraceHarness) doStep(rng *rand.Rand, workerID int) {
 	}
 }
 
+func runDocumentsConcurrentRaceStress(t *testing.T, lim workspace.DocumentLimits) {
+	t.Helper()
+	docs, err := workspace.NewDocuments(lim)
+	if err != nil {
+		t.Fatalf("NewDocuments: %v", err)
+	}
+	fDocs, err := workspace.NewDocuments(lim)
+	if err != nil {
+		t.Fatalf("foreign NewDocuments: %v", err)
+	}
+	foreignRT, err := fDocs.BeginRead("u1")
+	if err != nil {
+		t.Fatalf("foreign BeginRead: %v", err)
+	}
+
+	uris := []source.URI{"u1", "u2", "u3", "u4"}
+
+	// poolMu guards ONLY the test ReadTicket ring buffer and is NEVER held across any docs.* call.
+	var poolMu sync.Mutex
+	rtPool := make([]workspace.ReadTicket, 0, 64)
+	pushRT := func(rt workspace.ReadTicket) {
+		poolMu.Lock()
+		if len(rtPool) < 64 {
+			rtPool = append(rtPool, rt)
+		} else {
+			_, _, rev := readTicketInfo(rt, docs)
+			rtPool[rev%len(rtPool)] = rt
+		}
+		poolMu.Unlock()
+	}
+	pickRT := func(rng *rand.Rand) (workspace.ReadTicket, bool) {
+		poolMu.Lock()
+		defer poolMu.Unlock()
+		if len(rtPool) == 0 {
+			return workspace.ReadTicket{}, false
+		}
+		return rtPool[rng.IntN(len(rtPool))], true
+	}
+
+	const numWriters = 8
+	const opsPerWriter = 250
+	revsPerWorker := make([][]source.Revision, numWriters)
+
+	start := make(chan struct{})
+	stopReads := make(chan struct{})
+	var readerWG sync.WaitGroup
+	for rid := range 2 {
+		readerWG.Add(1)
+		go func(id int) {
+			defer readerWG.Done()
+			<-start
+			rng := rand.New(rand.NewPCG(uint64(2100+id), uint64(21001+id)))
+			for {
+				select {
+				case <-stopReads:
+					return
+				default:
+					u := uris[rng.IntN(len(uris))]
+					if snap, ok := docs.Snapshot(u); ok {
+						if snap.Revision() == 0 || len(snap.Text()) > lim.FileBytes || !utf8.ValidString(snap.Text()) {
+							t.Errorf("reader %d: invalid snapshot for %s: rev=%d len=%d", id, u, snap.Revision(), len(snap.Text()))
+							return
+						}
+					}
+					if ob := docs.OpenBytes(); ob < 0 || ob > lim.OpenBytes {
+						t.Errorf("reader %d: OpenBytes out of range: %d (limit=%d)", id, ob, lim.OpenBytes)
+						return
+					}
+				}
+			}
+		}(rid)
+	}
+
+	var writerWG sync.WaitGroup
+	for wid := range numWriters {
+		writerWG.Add(1)
+		go func(id int) {
+			defer writerWG.Done()
+			<-start
+			rng := rand.New(rand.NewPCG(uint64(2200+id), uint64(25001+id)))
+			localRevs := make([]source.Revision, 0, opsPerWriter)
+			var lastOwn workspace.ReadTicket
+			var hasOwn bool
+
+			for range opsPerWriter {
+				u := uris[rng.IntN(len(uris))]
+				switch rng.IntN(7) {
+				case 0: // Open (no external lock)
+					texts := []string{"hello", "world!!", "0123456789abcdefX", string([]byte{0xff, 0xfe}), ""}
+					idxChoice := rng.IntN(len(texts))
+					txt := texts[idxChoice]
+					expectFail := len(txt) > lim.FileBytes || !utf8.ValidString(txt)
+					snap, oerr := docs.Open(u, txt)
+					if expectFail && oerr == nil {
+						t.Errorf("writer %d: Open unexpectedly accepted invalid/oversized text", id)
+					}
+					if oerr == nil {
+						if snap.Revision() == 0 || len(snap.Text()) != len(txt) {
+							t.Errorf("writer %d: Open returned invalid snapshot rev=%d len=%d", id, snap.Revision(), len(snap.Text()))
+						}
+						localRevs = append(localRevs, snap.Revision())
+					} else if !expectFail && !errors.Is(oerr, workspace.ErrLimit) && !errors.Is(oerr, workspace.ErrOverlay) {
+						t.Errorf("writer %d: unexpected Open error: %v", id, oerr)
+					}
+
+				case 1: // Change (no external lock)
+					snap, isOpen := docs.Snapshot(u)
+					baseRev := source.Revision(0)
+					curLen := 0
+					if isOpen {
+						baseRev = snap.Revision()
+						curLen = len(snap.Text())
+					}
+					if rng.IntN(4) == 0 {
+						baseRev += 5
+					}
+					var changes []source.Change
+					expectFail := false
+					switch rng.IntN(5) {
+					case 0:
+						changes = []source.Change{{Range: source.Span{Start: 0, End: 0}, Text: "ab"}}
+					case 1:
+						expectFail = true
+						changes = []source.Change{{Range: source.Span{Start: 0, End: 0}, Text: "0123456789abcdefghijk"}}
+					case 2:
+						expectFail = true
+						changes = []source.Change{{Range: source.Span{Start: 0, End: 0}, Text: string([]byte{0xff})}}
+					case 3:
+						expectFail = true
+						changes = []source.Change{{Range: source.Span{Start: 0, End: lim.FileBytes + 5}, Text: "x"}}
+					case 4:
+						changes = []source.Change{{Range: source.Span{Start: 0, End: curLen}, Text: "xy"}}
+					}
+					ns, cerr := docs.Change(u, baseRev, changes)
+					if expectFail && cerr == nil {
+						t.Errorf("writer %d: Change unexpectedly accepted invalid/oversized/out-of-range edit", id)
+					}
+					if cerr == nil {
+						if ns.Revision() <= baseRev || len(ns.Text()) > lim.FileBytes || !utf8.ValidString(ns.Text()) {
+							t.Errorf("writer %d: Change produced invalid snapshot rev=%d base=%d len=%d", id, ns.Revision(), baseRev, len(ns.Text()))
+						}
+						localRevs = append(localRevs, ns.Revision())
+					} else if !expectFail && !errors.Is(cerr, workspace.ErrStale) && !errors.Is(cerr, workspace.ErrLimit) {
+						t.Errorf("writer %d: unexpected Change error: %v", id, cerr)
+					}
+
+				case 2: // BeginRead (no external lock)
+					rt, berr := docs.BeginRead(u)
+					if berr == nil {
+						lastOwn, hasOwn = rt, true
+						pushRT(rt)
+					} else if !errors.Is(berr, workspace.ErrLimit) && !errors.Is(berr, workspace.ErrOverlay) {
+						t.Errorf("writer %d: unexpected BeginRead error: %v", id, berr)
+					}
+
+				case 3: // PublishRead (no external lock)
+					var rt workspace.ReadTicket
+					expectStale := false
+					switch rng.IntN(10) {
+					case 0:
+						rt = foreignRT
+						expectStale = true
+					case 1:
+						rt = workspace.ReadTicket{}
+						expectStale = true
+					case 2, 3, 4:
+						if hasOwn {
+							rt = lastOwn
+						} else if prt, ok := pickRT(rng); ok {
+							rt = prt
+						} else {
+							expectStale = true
+						}
+					default:
+						if prt, ok := pickRT(rng); ok {
+							rt = prt
+						} else {
+							expectStale = true
+						}
+					}
+					texts := []string{"disk", "0123456789abcdefghijk", string([]byte{0xff, 0xfe}), "ok"}
+					txt := texts[rng.IntN(len(texts))]
+					expectFail := expectStale || len(txt) > lim.FileBytes || !utf8.ValidString(txt)
+					snap, perr := docs.PublishRead(rt, txt)
+					if expectStale && !errors.Is(perr, workspace.ErrStale) {
+						t.Errorf("writer %d: foreign/zero PublishRead got %v, want ErrStale", id, perr)
+					}
+					if expectFail && perr == nil {
+						t.Errorf("writer %d: PublishRead unexpectedly succeeded on invalid/oversized/stale input", id)
+					}
+					if perr == nil {
+						if snap.Revision() == 0 || len(snap.Text()) != len(txt) {
+							t.Errorf("writer %d: PublishRead returned invalid snapshot rev=%d len=%d", id, snap.Revision(), len(snap.Text()))
+						}
+						localRevs = append(localRevs, snap.Revision())
+					} else if !expectFail && !errors.Is(perr, workspace.ErrStale) {
+						t.Errorf("writer %d: unexpected PublishRead error: %v", id, perr)
+					}
+
+				case 4: // DiscardRead (no external lock)
+					var rt workspace.ReadTicket
+					expectFalse := false
+					switch rng.IntN(8) {
+					case 0:
+						rt = foreignRT
+						expectFalse = true
+					case 1:
+						rt = workspace.ReadTicket{}
+						expectFalse = true
+					default:
+						if prt, ok := pickRT(rng); ok {
+							rt = prt
+						} else {
+							expectFalse = true
+						}
+					}
+					if ok := docs.DiscardRead(rt); expectFalse && ok {
+						t.Errorf("writer %d: foreign/zero DiscardRead unexpectedly returned true", id)
+					}
+
+				case 5: // Invalidate (no external lock)
+					docs.Invalidate(u)
+
+				case 6: // Close (no external lock)
+					_ = docs.Close(u)
+				}
+			}
+			revsPerWorker[id] = localRevs
+		}(wid)
+	}
+
+	close(start)
+	writerWG.Wait()
+	close(stopReads)
+	readerWG.Wait()
+
+	// Verify every published snapshot revision across all unserialized writers is strictly unique.
+	seenRev := make(map[source.Revision]struct{}, numWriters*opsPerWriter)
+	for wid, revs := range revsPerWorker {
+		for _, r := range revs {
+			if _, dup := seenRev[r]; dup {
+				t.Fatalf("duplicate Documents snapshot revision %d emitted under concurrent writers (worker %d)", r, wid)
+			}
+			seenRev[r] = struct{}{}
+		}
+	}
+
+	// Verify quiescent OpenBytes accounting and clean drain to zero.
+	sumBytes, openCount := 0, 0
+	for _, u := range uris {
+		if snap, ok := docs.Snapshot(u); ok {
+			openCount++
+			sumBytes += len(snap.Text())
+		}
+	}
+	if openCount > lim.Entries || docs.OpenBytes() != sumBytes || sumBytes > lim.OpenBytes {
+		t.Fatalf("post-stress Documents accounting mismatch: openCount=%d OpenBytes=%d sumBytes=%d limits=%+v",
+			openCount, docs.OpenBytes(), sumBytes, lim)
+	}
+	for _, u := range uris {
+		docs.Close(u)
+		docs.Invalidate(u)
+	}
+	if docs.OpenBytes() != 0 {
+		t.Fatalf("post-drain Documents OpenBytes=%d, want 0", docs.OpenBytes())
+	}
+	t.Logf("Documents concurrent_race_stress (%d unserialized writers + 2 readers): %d unique revisions, clean drain", numWriters, len(seenRev))
+}
+
 func TestTraceConformanceDocuments(t *testing.T) {
-	tc := requireToolchain(t)
 	lim := workspace.DocumentLimits{Entries: 3, FileBytes: 16, OpenBytes: 24}
+
+	// True unserialized multi-writer + multi-reader stress under -race (no external lock).
+	// Runs even when the external TLA+ toolchain is unavailable.
+	t.Run("concurrent_race_stress", func(t *testing.T) {
+		runDocumentsConcurrentRaceStress(t, lim)
+	})
+
+	tc := requireToolchain(t)
 
 	var goodTrace []map[string]any
 	t.Run("single_threaded", func(t *testing.T) {
@@ -935,6 +1554,10 @@ func TestTraceConformanceDocuments(t *testing.T) {
 		t.Logf("DocumentsTraceValidate single_threaded conformed across %d ops (%d TLC states)", len(h.trace)-1, res.DistinctStates)
 	})
 
+	// Multi-worker linearized trace check: h.linMu fixes the write linearization
+	// order across 4 worker goroutines so TLC can replay exact post-op snapshots
+	// without production trace hooks; the background reader runs without h.linMu.
+	// Unserialized write-write contention is covered by concurrent_race_stress.
 	t.Run("concurrent_linearized", func(t *testing.T) {
 		h := newDocsTraceHarness(t, lim)
 		stopReads := make(chan struct{})
@@ -1050,6 +1673,13 @@ type wqTraceHarness struct {
 	uris      []source.URI
 	prios     []workspace.Priority
 
+	// linMu serializes only the test harness's write+snapshot step so that
+	// multi-worker Go executions record a deterministic linearization order
+	// and consistent Len/Backlog snapshots for TLC trace replay without adding
+	// instrumentation hooks to production packages. Background readers in
+	// concurrent_linearized do NOT acquire linMu, and unserialized multi-writer
+	// write-write races are covered under -race by the sibling
+	// concurrent_race_stress subtest.
 	linMu   sync.Mutex
 	allRuns []workspace.WorkTicket
 	trace   []map[string]any
@@ -1184,9 +1814,229 @@ func (h *wqTraceHarness) doStep(rng *rand.Rand, workerID int) {
 	}
 }
 
+func runWorkQueueConcurrentRaceStress(t *testing.T, readyCap, outCap int) {
+	t.Helper()
+	wq, err := workspace.NewWorkQueue(readyCap, outCap)
+	if err != nil {
+		t.Fatalf("NewWorkQueue: %v", err)
+	}
+	fwq, err := workspace.NewWorkQueue(1, 2)
+	if err != nil {
+		t.Fatalf("foreign NewWorkQueue: %v", err)
+	}
+	if err := fwq.Put(workspace.Job{URI: "u1", Priority: workspace.Current}); err != nil {
+		t.Fatalf("foreign Put: %v", err)
+	}
+	foreignTK, ok := fwq.Pop()
+	if !ok {
+		t.Fatal("foreign Pop failed")
+	}
+
+	uris := []source.URI{"u1", "u2", "u3", "u4", "u5"}
+	uriIdx := make(map[source.URI]int, len(uris))
+	for i, u := range uris {
+		uriIdx[u] = i
+	}
+	prios := []workspace.Priority{workspace.Current, workspace.Related, workspace.Background}
+	inFlight := make([]atomic.Int32, len(uris))
+
+	// staleMu guards ONLY the already-completed ticket buffer and is NEVER held across any wq.* call.
+	var staleMu sync.Mutex
+	stalePool := make([]workspace.WorkTicket, 0, 64)
+	pushStale := func(tk workspace.WorkTicket) {
+		staleMu.Lock()
+		if len(stalePool) < 64 {
+			stalePool = append(stalePool, tk)
+		} else {
+			_, run := workTicketInfo(tk, wq)
+			stalePool[run%len(stalePool)] = tk
+		}
+		staleMu.Unlock()
+	}
+	pickStale := func(rng *rand.Rand) (workspace.WorkTicket, bool) {
+		staleMu.Lock()
+		defer staleMu.Unlock()
+		if len(stalePool) == 0 {
+			return workspace.WorkTicket{}, false
+		}
+		return stalePool[rng.IntN(len(stalePool))], true
+	}
+
+	const numWriters = 8
+	const opsPerWriter = 250
+	runsPerWorker := make([][]int, numWriters)
+
+	start := make(chan struct{})
+	stopReads := make(chan struct{})
+	var readerWG sync.WaitGroup
+	for rid := range 2 {
+		readerWG.Add(1)
+		go func(id int) {
+			defer readerWG.Done()
+			<-start
+			rng := rand.New(rand.NewPCG(uint64(3100+id), uint64(31001+id)))
+			for {
+				select {
+				case <-stopReads:
+					return
+				default:
+					u := uris[rng.IntN(len(uris))]
+					if l := wq.Len(); l < 0 || l > readyCap {
+						t.Errorf("reader %d: WorkQueue Len out of bounds: %d (readyCap=%d)", id, l, readyCap)
+						return
+					}
+					if b := wq.Backlog(); b < 0 || b > outCap {
+						t.Errorf("reader %d: WorkQueue Backlog out of bounds: %d (outCap=%d)", id, b, outCap)
+						return
+					}
+					_ = wq.Pending(u)
+					_ = wq.Running(u)
+					_ = wq.Waiting(u)
+					select {
+					case <-wq.Wake():
+					default:
+					}
+				}
+			}
+		}(rid)
+	}
+
+	var writerWG sync.WaitGroup
+	for wid := range numWriters {
+		writerWG.Add(1)
+		go func(id int) {
+			defer writerWG.Done()
+			<-start
+			rng := rand.New(rand.NewPCG(uint64(3200+id), uint64(35001+id)))
+			localRuns := make([]int, 0, opsPerWriter)
+
+			for range opsPerWriter {
+				u := uris[rng.IntN(len(uris))]
+				p := prios[rng.IntN(len(prios))]
+
+				switch rng.IntN(4) {
+				case 0: // Put (no external lock)
+					if rng.IntN(16) == 0 {
+						if err := wq.Put(workspace.Job{URI: "", Priority: p}); err == nil {
+							t.Errorf("writer %d: Put accepted empty URI", id)
+						}
+						continue
+					}
+					if err := wq.Put(workspace.Job{URI: u, Priority: p}); err != nil && !errors.Is(err, workspace.ErrLimit) {
+						t.Errorf("writer %d: unexpected Put error: %v", id, err)
+					}
+
+				case 1: // Pop -> verify single-run-per-URI live -> Complete (no external lock)
+					tk, ok := wq.Pop()
+					if !ok {
+						continue
+					}
+					ui, known := uriIdx[tk.URI]
+					if !known {
+						t.Errorf("writer %d: Pop returned unknown URI %q", id, tk.URI)
+						continue
+					}
+					// Live mutual exclusion check: only this goroutine owns tk and will Complete(tk).
+					if active := inFlight[ui].Add(1); active != 1 {
+						t.Errorf("writer %d: URI %s dispatched concurrently (%d active runs)", id, tk.URI, active)
+					}
+					_, run := workTicketInfo(tk, wq)
+					if run <= 0 {
+						t.Errorf("writer %d: Pop returned non-positive run serial %d", id, run)
+					} else {
+						localRuns = append(localRuns, run)
+					}
+					// Interleave a concurrent Put or Remove while tk is running.
+					switch rng.IntN(3) {
+					case 0:
+						_ = wq.Put(workspace.Job{URI: tk.URI, Priority: prios[rng.IntN(len(prios))]})
+					case 1:
+						wq.Remove(tk.URI)
+					}
+					inFlight[ui].Add(-1)
+					_ = wq.Complete(tk)
+					// A second Complete on the already-completed ticket must always be rejected.
+					if wq.Complete(tk) {
+						t.Errorf("writer %d: duplicate Complete succeeded for URI %s run %d", id, tk.URI, run)
+					}
+					pushStale(tk)
+
+				case 2: // Complete on foreign / zero / already-completed stale ticket (no external lock)
+					switch rng.IntN(3) {
+					case 0:
+						if wq.Complete(foreignTK) {
+							t.Errorf("writer %d: foreign Complete unexpectedly returned true", id)
+						}
+					case 1:
+						if wq.Complete(workspace.WorkTicket{URI: u}) {
+							t.Errorf("writer %d: zero-ticket Complete unexpectedly returned true", id)
+						}
+					default:
+						if stale, has := pickStale(rng); has {
+							if wq.Complete(stale) {
+								t.Errorf("writer %d: stale Complete unexpectedly returned true for %s", id, stale.URI)
+							}
+						}
+					}
+
+				case 3: // Remove (no external lock)
+					wq.Remove(u)
+				}
+			}
+			runsPerWorker[id] = localRuns
+		}(wid)
+	}
+
+	close(start)
+	writerWG.Wait()
+	close(stopReads)
+	readerWG.Wait()
+
+	// Verify strict uniqueness of every popped run serial across all unserialized writers.
+	seenRun := make(map[int]struct{}, numWriters*opsPerWriter)
+	for wid, runs := range runsPerWorker {
+		for _, r := range runs {
+			if _, dup := seenRun[r]; dup {
+				t.Fatalf("duplicate WorkQueue run serial %d emitted under concurrent writers (worker %d)", r, wid)
+			}
+			seenRun[r] = struct{}{}
+		}
+	}
+	for i, u := range uris {
+		if n := inFlight[i].Load(); n != 0 {
+			t.Fatalf("URI %s left with non-zero inFlight count %d", u, n)
+		}
+	}
+
+	// Verify quiescent bounds and clean drain back to empty.
+	if l, b := wq.Len(), wq.Backlog(); l < 0 || l > readyCap || b < 0 || l+b > outCap {
+		t.Fatalf("post-stress WorkQueue bounds violated: len=%d backlog=%d readyCap=%d outCap=%d", l, b, readyCap, outCap)
+	}
+	for _, u := range uris {
+		wq.Remove(u)
+	}
+	if wq.Len() != 0 || wq.Backlog() != 0 {
+		t.Fatalf("post-drain WorkQueue not empty: len=%d backlog=%d", wq.Len(), wq.Backlog())
+	}
+	for _, u := range uris {
+		if wq.Pending(u) || wq.Running(u) || wq.Waiting(u) {
+			t.Fatalf("post-drain URI %s still tracked: pending=%v running=%v waiting=%v",
+				u, wq.Pending(u), wq.Running(u), wq.Waiting(u))
+		}
+	}
+	t.Logf("WorkQueue concurrent_race_stress (%d unserialized writers + 2 readers): %d unique runs, clean drain", numWriters, len(seenRun))
+}
+
 func TestTraceConformanceWorkQueue(t *testing.T) {
-	tc := requireToolchain(t)
 	const readyCap, outCap = 2, 4
+
+	// True unserialized multi-writer + multi-reader stress under -race (no external lock).
+	// Runs even when the external TLA+ toolchain is unavailable.
+	t.Run("concurrent_race_stress", func(t *testing.T) {
+		runWorkQueueConcurrentRaceStress(t, readyCap, outCap)
+	})
+
+	tc := requireToolchain(t)
 
 	var goodTrace []map[string]any
 	t.Run("single_threaded", func(t *testing.T) {
@@ -1203,6 +2053,10 @@ func TestTraceConformanceWorkQueue(t *testing.T) {
 		t.Logf("WorkQueueTraceValidate single_threaded conformed across %d ops (%d TLC states)", len(h.trace)-1, res.DistinctStates)
 	})
 
+	// Multi-worker linearized trace check: h.linMu fixes the write linearization
+	// order across 4 worker goroutines so TLC can replay exact post-op snapshots
+	// without production trace hooks; the background reader runs without h.linMu.
+	// Unserialized write-write contention is covered by concurrent_race_stress.
 	t.Run("concurrent_linearized", func(t *testing.T) {
 		h := newWQTraceHarness(t, readyCap, outCap)
 		stopReads := make(chan struct{})
