@@ -4,6 +4,8 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"testing"
 	"time"
 
@@ -100,13 +102,14 @@ func TestTLCModelSuite(t *testing.T) {
 		{name: "SchemaQuerySemantics_BugWitness", spec: "stratum4_schema/SchemaQuerySemantics.tla", cfg: "stratum4_schema/SchemaQuerySemantics_BugWitness.cfg", expectPass: false, expectViolatedInv: "StatelessMatchesRefInv"},
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
 	defer cancel()
 
+	workers := strconv.Itoa(max(1, min(runtime.NumCPU(), 8)))
 	for _, tcCase := range cases {
 		t.Run(tcCase.name, func(t *testing.T) {
 			res, err := tc.RunTLC(ctx, filepath.Clean(tcCase.spec), filepath.Clean(tcCase.cfg), tla.TLCOptions{
-				Workers: "8",
+				Workers: workers,
 				MaxHeap: "2g",
 			})
 			if err != nil {
