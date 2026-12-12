@@ -180,29 +180,130 @@ func hasValidPercentEscapes(s string) bool {
 	return true
 }
 
-// hasURIScheme checks whether u is an absolute URI with an RFC 3986 scheme and
-// no fragment, excluding Windows drive-letter paths (e.g. "C:\...").
-func hasURIScheme(u string) bool {
-	if u == "" || strings.IndexByte(u, '#') >= 0 || !hasValidPercentEscapes(u) {
-		return false
+func isSafeFastAuthority(auth string) bool {
+	if auth == "" {
+		return true
 	}
-	if len(u) >= 3 && u[1] == ':' && u[2] == '\\' {
-		return false
-	}
-	c0 := u[0]
-	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z')) {
-		return false
-	}
-	for i := 1; i < len(u); i++ {
-		c := u[i]
-		if c == ':' {
-			return true
+	host := auth
+	if colon := strings.IndexByte(auth, ':'); colon >= 0 {
+		host = auth[:colon]
+		port := auth[colon+1:]
+		if port == "" {
+			return false
 		}
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+		for i := range len(port) {
+			if port[i] < '0' || port[i] > '9' {
+				return false
+			}
+		}
+	}
+	for i := range len(host) {
+		c := host[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~') {
 			return false
 		}
 	}
-	return false
+	return true
+}
+
+func isMetaSchemaHostURL(u string) bool {
+	colon := strings.IndexByte(u, ':')
+	if colon <= 0 {
+		return false
+	}
+	scheme := u[:colon]
+	if !strings.EqualFold(scheme, "http") && !strings.EqualFold(scheme, "https") {
+		return false
+	}
+	rest := u[colon+1:]
+	if !strings.HasPrefix(rest, "//") {
+		return false
+	}
+	auth := rest[2:]
+	if idx := strings.IndexAny(auth, "/?"); idx >= 0 {
+		auth = auth[:idx]
+	}
+	if port := strings.IndexByte(auth, ':'); port >= 0 {
+		auth = auth[:port]
+	}
+	return strings.EqualFold(auth, "json-schema.org")
+}
+
+// isSafeFastURI checks a strict ASCII subset of URIs / URI references that
+// net/url.Parse and jsonschema/v6 uri-reference validation are guaranteed to
+// accept without error. Anything outside this subset returns false so callers
+// fall back to jsonschema/v6 for authoritative validation.
+func isSafeFastURI(s string, requireScheme bool) bool {
+	if s == "" || strings.IndexByte(s, '#') >= 0 || !hasValidPercentEscapes(s) {
+		return false
+	}
+	if len(s) >= 3 && s[1] == ':' && s[2] == '\\' {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if c <= ' ' || c >= 0x7f || c == '\\' {
+			return false
+		}
+	}
+	rest := s
+	hasScheme := false
+	for i := range len(s) {
+		c := s[i]
+		if c == ':' {
+			if i == 0 {
+				return false
+			}
+			hasScheme = true
+			rest = s[i+1:]
+			break
+		}
+		if c == '/' || c == '?' {
+			break
+		}
+		if i == 0 {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+				break
+			}
+		} else if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
+			break
+		}
+	}
+	if requireScheme && !hasScheme {
+		return false
+	}
+	if !hasScheme {
+		// Go's net/url.Parse rejects ':' in the first path segment of a relative URI.
+		for i := 0; i < len(rest) && rest[i] != '/' && rest[i] != '?'; i++ {
+			if rest[i] == ':' {
+				return false
+			}
+		}
+	}
+	if q := strings.IndexByte(rest, '?'); q >= 0 {
+		rest = rest[:q]
+	}
+	if strings.HasPrefix(rest, "//") {
+		auth := rest[2:]
+		if slash := strings.IndexByte(auth, '/'); slash >= 0 {
+			auth = auth[:slash]
+		}
+		if !isSafeFastAuthority(auth) {
+			return false
+		}
+	}
+	return true
+}
+
+// hasURIScheme checks whether u is an absolute URI safe for the fast path:
+// valid RFC 3986 scheme, safe authority/port, no control characters or
+// fragment, excluding Windows drive-letter paths and json-schema.org URLs
+// (which include built-in metaschemas rejected by jsonschema/v6 AddResource).
+func hasURIScheme(u string) bool {
+	if !isSafeFastURI(u, true) || isMetaSchemaHostURL(u) {
+		return false
+	}
+	return true
 }
 
 func isDraft2020URL(s string) bool {
@@ -211,15 +312,7 @@ func isDraft2020URL(s string) bool {
 }
 
 func isValidFastID(id string) bool {
-	if id == "" || strings.IndexByte(id, '#') >= 0 || !hasValidPercentEscapes(id) {
-		return false
-	}
-	for i := range len(id) {
-		if id[i] <= ' ' || id[i] >= 0x7f {
-			return false
-		}
-	}
-	return true
+	return isSafeFastURI(id, false)
 }
 
 type rawSpan struct {
@@ -1032,6 +1125,8 @@ func (fc *fastCompiler) compileObjectAt(sch *jsonschema.Schema, i int, isRoot bo
 	}
 
 	var (
+		refStr      string
+		hasRef      bool
 		thenSub     *jsonschema.Schema
 		elseSub     *jsonschema.Schema
 		minContains *int
@@ -1095,10 +1190,14 @@ func (fc *fastCompiler) compileObjectAt(sch *jsonschema.Schema, i int, isRoot bo
 			return 0, false
 
 		case "$ref":
-			refStr, next, ok := parseString(src, i)
-			if !ok || !fc.bindRef(sch, refStr) {
+			parsedRef, next, ok := parseString(src, i)
+			if !ok {
 				return 0, false
 			}
+			// Defer binding until object end so duplicate "$ref" keys follow
+			// encoding/json last-key-wins semantics without leaving stale pendingRefs.
+			refStr = parsedRef
+			hasRef = true
 			i = next
 
 		case "type":
@@ -1737,6 +1836,9 @@ func (fc *fastCompiler) compileObjectAt(sch *jsonschema.Schema, i int, isRoot bo
 		return 0, false
 	}
 
+	if hasRef && !fc.bindRef(sch, refStr) {
+		return 0, false
+	}
 	if sch.Contains != nil {
 		sch.MinContains = minContains
 		sch.MaxContains = maxContains

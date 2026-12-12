@@ -24,6 +24,7 @@ type Toolchain struct {
 	TLAToolsJar    string
 	CommunityJar   string
 	CommonLibDir   string
+	Stratum1LibDir string
 }
 
 // TLCResult summarizes one TLC model-checker execution.
@@ -82,11 +83,16 @@ func DiscoverToolchain(tlaRoot string) (Toolchain, error) {
 	if err != nil {
 		return Toolchain{}, fmt.Errorf("resolve common lib dir: %w", err)
 	}
+	stratum1Dir, err := filepath.Abs(filepath.Join(tlaRoot, "stratum1_concurrency"))
+	if err != nil {
+		return Toolchain{}, fmt.Errorf("resolve stratum1 lib dir: %w", err)
+	}
 	return Toolchain{
-		JavaBin:      javaBin,
-		TLAToolsJar:  toolsJar,
-		CommunityJar: commJar,
-		CommonLibDir: commonDir,
+		JavaBin:        javaBin,
+		TLAToolsJar:    toolsJar,
+		CommunityJar:   commJar,
+		CommonLibDir:   commonDir,
+		Stratum1LibDir: stratum1Dir,
 	}, nil
 }
 
@@ -130,6 +136,13 @@ func (tc Toolchain) classpath() string {
 	return tc.TLAToolsJar
 }
 
+func (tc Toolchain) tlaLibraryPath() string {
+	if tc.Stratum1LibDir != "" {
+		return tc.CommonLibDir + string(os.PathListSeparator) + tc.Stratum1LibDir
+	}
+	return tc.CommonLibDir
+}
+
 // RunSANY parses and level-checks a TLA+ module via tla2sany.SANY.
 func (tc Toolchain) RunSANY(ctx context.Context, specPath string) (string, error) {
 	absSpec, err := filepath.Abs(specPath)
@@ -137,7 +150,7 @@ func (tc Toolchain) RunSANY(ctx context.Context, specPath string) (string, error
 		return "", err
 	}
 	args := []string{
-		"-DTLA-Library=" + tc.CommonLibDir,
+		"-DTLA-Library=" + tc.tlaLibraryPath(),
 		"-cp", tc.classpath(),
 		"tla2sany.SANY",
 		absSpec,
@@ -152,12 +165,16 @@ func (tc Toolchain) RunSANY(ctx context.Context, specPath string) (string, error
 }
 
 // TLCOptions controls a TLC run.
+// Reactive and continuous models must set CheckDeadlock: true.
+// Finite-step terminating models without a terminal self-loop may set
+// CheckDeadlock: false only with a non-empty DeadlockSkipReason.
 type TLCOptions struct {
-	CheckDeadlock bool
-	Workers       string
-	MaxHeap       string
-	ExtraArgs     []string
-	Env           []string
+	CheckDeadlock      bool
+	DeadlockSkipReason string
+	Workers            string
+	MaxHeap            string
+	ExtraArgs          []string
+	Env                []string
 }
 
 // RunTLC runs TLC on specPath with cfgPath and captures state metrics and any JSON counterexample trace.
@@ -190,7 +207,7 @@ func (tc Toolchain) RunTLC(ctx context.Context, specPath, cfgPath string, opts T
 	args := []string{
 		"-XX:+UseParallelGC",
 		"-Xmx" + heap,
-		"-DTLA-Library=" + tc.CommonLibDir,
+		"-DTLA-Library=" + tc.tlaLibraryPath(),
 		"-cp", tc.classpath(),
 		"tlc2.TLC",
 		"-cleanup",
@@ -202,6 +219,9 @@ func (tc Toolchain) RunTLC(ctx context.Context, specPath, cfgPath string, opts T
 		"-config", absCfg,
 	}
 	if !opts.CheckDeadlock {
+		if strings.TrimSpace(opts.DeadlockSkipReason) == "" {
+			return TLCResult{}, errors.New("RunTLC: CheckDeadlock=false requires an explicit non-empty DeadlockSkipReason")
+		}
 		args = append(args, "-deadlock")
 	}
 	args = append(args, opts.ExtraArgs...)

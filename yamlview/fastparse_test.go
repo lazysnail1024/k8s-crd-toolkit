@@ -5,6 +5,7 @@ package yamlview
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"strings"
 	"testing"
 
@@ -184,4 +185,109 @@ func FuzzFastParseMatchesFallback(f *testing.F) {
 			equalNodes(t, fmt.Sprintf("doc[%d]", i), gd[i].Root(), wd[i].Root())
 		}
 	})
+}
+
+func TestDifferentialFastParseVsFallbackGenerated(t *testing.T) {
+	ctx := context.Background()
+	rng := rand.New(rand.NewPCG(2026, 7002))
+	keys := []string{"a", "b", "name", "spec", "items", "x-ext", "'yes'", `"k1"`}
+	scalars := []string{
+		"1", "0", "-42", "true", "false", "null", "hello",
+		`"hi\nworld"`, "'it''s'", "[]", "{}", "[1, 2, 3]", "{a: 1, b: true}",
+		"|\n    line1\n    line2", "|-\n    strip", ">+\n    fold\n",
+		"\u4e2d\u6587", "\U0001f600",
+	}
+	genDoc := func() string {
+		var sb strings.Builder
+		nl := "\n"
+		if rng.IntN(4) == 0 {
+			nl = "\r\n"
+		}
+		if rng.IntN(3) == 0 {
+			sb.WriteString("---" + nl)
+		}
+		if rng.IntN(3) == 0 {
+			sb.WriteString("# header comment" + nl)
+		}
+		entries := 1 + rng.IntN(5)
+		for range entries {
+			k := keys[rng.IntN(len(keys))]
+			switch rng.IntN(5) {
+			case 0:
+				sb.WriteString(k + ": " + scalars[rng.IntN(len(scalars))] + nl)
+			case 1:
+				sb.WriteString(k + ":" + nl)
+				for range 1 + rng.IntN(3) {
+					sb.WriteString("  " + keys[rng.IntN(len(keys))] + ": " + scalars[rng.IntN(10)] + nl)
+				}
+			case 2:
+				sb.WriteString(k + ":" + nl)
+				indent := "  "
+				if rng.IntN(2) == 0 {
+					indent = ""
+				}
+				for range 1 + rng.IntN(3) {
+					sb.WriteString(indent + "- " + scalars[rng.IntN(10)] + nl)
+				}
+			case 3:
+				sb.WriteString(k + ": {" + nl + "  a: 1," + nl + "  # mid" + nl + "  b: 2" + nl + "}" + nl)
+			case 4:
+				sb.WriteString(k + ": # empty" + nl)
+			}
+		}
+		return sb.String()
+	}
+
+	fastHits := 0
+	for i := range 200 {
+		text := genDoc()
+		snap, err := source.New("file:///gen.yaml", 1, text)
+		if err != nil {
+			t.Fatalf("case %d: source.New: %v", i, err)
+		}
+		got, ok, ferr := fastParse(ctx, text)
+		if ferr != nil {
+			t.Fatalf("case %d: fastParse err=%v text=%q", i, ferr, text)
+		}
+		if !ok {
+			continue
+		}
+		fastHits++
+		want, werr := parseFallback(ctx, text)
+		if werr != nil {
+			t.Fatalf("case %d: fastParse succeeded but fallback failed (%v) on %q", i, werr, text)
+		}
+		if len(got.Issues()) != len(want.Issues()) {
+			t.Fatalf("case %d: issues got=%d want=%d on %q", i, len(got.Issues()), len(want.Issues()), text)
+		}
+		gd, wd := got.Documents(), want.Documents()
+		if len(gd) != len(wd) {
+			t.Fatalf("case %d: docs got=%d want=%d on %q", i, len(gd), len(wd), text)
+		}
+		for d := range gd {
+			if gd[d].Span() != wd[d].Span() || gd[d].Complete() != wd[d].Complete() {
+				t.Fatalf("case %d doc[%d]: got=(%v,%v) want=(%v,%v)", i, d, gd[d].Span(), gd[d].Complete(), wd[d].Span(), wd[d].Complete())
+			}
+			gcs, ge := gd[d].ContentSpan(snap)
+			wcs, we := wd[d].ContentSpan(snap)
+			if ge != nil || we != nil || gcs != wcs {
+				t.Fatalf("case %d doc[%d]: contentSpan got=(%v,%v) want=(%v,%v)", i, d, gcs, ge, wcs, we)
+			}
+			equalNodes(t, fmt.Sprintf("case%d.doc[%d]", i, d), gd[d].Root(), wd[d].Root())
+			// Out-of-range MemberAt / ElementAt must return zero-value without panicking.
+			root := gd[d].Root()
+			if m := root.MemberAt(-1); m.Key.Kind() != 0 || m.Value.Kind() != 0 {
+				t.Fatalf("case %d: MemberAt(-1) non-zero", i)
+			}
+			if m := root.MemberAt(len(root.Members()) + 1); m.Key.Kind() != 0 || m.Value.Kind() != 0 {
+				t.Fatalf("case %d: MemberAt(oob) non-zero", i)
+			}
+			if e := root.ElementAt(-1); e.Kind() != 0 {
+				t.Fatalf("case %d: ElementAt(-1) non-zero", i)
+			}
+		}
+	}
+	if fastHits < 50 {
+		t.Fatalf("expected substantial fastParse coverage, got only %d/200 fast hits", fastHits)
+	}
 }

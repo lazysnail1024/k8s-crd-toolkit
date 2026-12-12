@@ -58,3 +58,66 @@ func TestWorkerPoolIdleReclaimAndClose(t *testing.T) {
 		t.Fatalf("expected ErrClosed after Close, got %v", err)
 	}
 }
+
+func TestWorkerPoolSubmitFastPathRejectsCanceledAndClosed(t *testing.T) {
+	t.Run("canceled_ctx_with_idle_worker", func(t *testing.T) {
+		p := newWorkerPool(1, time.Second)
+		defer p.Close()
+
+		// Warm up one idle worker parked on <-p.jobs.
+		if _, err := p.Parse(context.Background(), "? a\n: 1\n"); err != nil {
+			t.Fatalf("warmup Parse: %v", err)
+		}
+		if p.activeWorkers() != 1 {
+			t.Fatalf("expected 1 active worker, got %d", p.activeWorkers())
+		}
+		time.Sleep(10 * time.Millisecond)
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		for i := range 20 {
+			job := parseJob{
+				call:   &parseCall{ctx: canceledCtx, text: "? a\n: 1\n"},
+				result: make(chan parseResult, 1),
+			}
+			err := p.submit(canceledCtx, job)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("iter %d: submit with canceled ctx returned %v, want context.Canceled", i, err)
+			}
+		}
+	})
+
+	t.Run("concurrent_submit_and_close", func(t *testing.T) {
+		for range 50 {
+			p := newWorkerPool(2, time.Second)
+			if _, err := p.Parse(context.Background(), "? a\n: 1\n"); err != nil {
+				t.Fatalf("warmup Parse: %v", err)
+			}
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for range 10 {
+						_, err := p.Parse(context.Background(), "? k\n: v\n")
+						if err != nil && !errors.Is(err, ErrClosed) {
+							t.Errorf("unexpected error during close race: %v", err)
+							return
+						}
+					}
+				}()
+			}
+			close(start)
+			if err := p.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			wg.Wait()
+			if got := p.activeWorkers(); got != 0 {
+				t.Fatalf("expected 0 active workers after Close, got %d", got)
+			}
+		}
+	})
+}

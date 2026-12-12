@@ -1,187 +1,204 @@
 ------------------------- MODULE IndexTraceValidate -------------------------
 (*
  * Trace validation specification checking real Go `index.Index` NDJSON traces
- * emitted by formal/tla/trace_conformance_test.go against our TLA+ model of
- * index lifecycle, tickets, scope membership, pending counts, and budgets.
+ * emitted by formal/tla/trace_conformance_test.go directly against the
+ * authoritative Stratum 1 behavioral spec `IndexLifecycle` via INSTANCE.
+ *
+ * Enforces exact parity on EVERY step:
+ *   - No blind ~ev.ok allowance: failure outcomes MUST match exact preconditions
+ *     and error classes (ErrStale, ErrLimit, ErrInvalid, ErrNoPrevious, ErrGen).
+ *   - Verifies exact ticket serial match against old.serial on Commit and Reuse.
+ *   - Verifies exact symbolsCount, usesCount, stringsCount, generation, file count,
+ *     scope pending count, Change.SemanticChanged, and Change.Affected set.
+ *   - Re-checks all IndexLifecycle structural invariants at every trace state.
  *)
 EXTENDS Integers, Sequences, FiniteSets, Json, IOUtils, ToolkitCommon
 
 Trace == ndJsonDeserialize(IOEnv.TRACE_PATH)
-
-Nil == "NIL"
-NoData == [present |-> FALSE]
+InitEv == Trace[1]
+InitURIs == Range(InitEv.uris)
+InitScopes == Range(InitEv.scopes)
 
 VARIABLES
     pc,            \* 1..(Len(Trace) + 1)
     generation,
-    files,         \* Map URI -> [scope, revision, serial, hasData, dataScope, symCount, useCount, dataBytes]
-    scopes,        \* Map Scope -> [order: Seq(URI), pendingSet: SUBSET URI]
+    files,
+    scopes,
+    definitions,
+    dependencies,
     symbolsCount,
     usesCount,
     stringsCount,
-    mismatch       \* Ghost flag: becomes TRUE on ANY divergence between Go trace and TLA+ model!
+    changeErrFlag,
+    mismatch
 
-vars == <<pc, generation, files, scopes, symbolsCount, usesCount, stringsCount, mismatch>>
+vars == <<pc, generation, files, scopes, definitions, dependencies,
+          symbolsCount, usesCount, stringsCount, changeErrFlag, mismatch>>
 
-AttachSc(scMap, sc, uri, isPend) ==
-    LET cur == IF sc \in DOMAIN scMap THEN scMap[sc] ELSE [order |-> <<>>, pendingSet |-> {}]
-        ord == IF SeqContains(cur.order, uri) THEN cur.order ELSE Append(cur.order, uri)
-        ps  == IF isPend THEN cur.pendingSet \cup {uri} ELSE cur.pendingSet \ {uri}
-    IN MapPut(scMap, sc, [order |-> ord, pendingSet |-> ps])
+IL == INSTANCE IndexLifecycle WITH
+    URIs          <- InitURIs,
+    Scopes        <- InitScopes,
+    Keys          <- {},
+    SymIDs        <- {},
+    Digests       <- {0, 1},
+    MaxRev        <- 0,
+    MaxGen        <- InitEv.maxGen,
+    LimFiles      <- InitEv.limFiles,
+    LimSymbols    <- InitEv.limSymbols,
+    LimRefs       <- InitEv.limRefs,
+    LimBytes      <- InitEv.limBytes,
+    URILen        <- InitEv.uriLen,
+    ScopeLen      <- InitEv.scopeLen,
+    generation    <- generation,
+    files         <- files,
+    scopes        <- scopes,
+    definitions   <- definitions,
+    dependencies  <- dependencies,
+    symbolsCount  <- symbolsCount,
+    usesCount     <- usesCount,
+    stringsCount  <- stringsCount,
+    changeErrFlag <- changeErrFlag
 
-DetachSc(scMap, sc, uri) ==
-    IF sc \notin DOMAIN scMap \/ ~SeqContains(scMap[sc].order, uri) THEN scMap
-    ELSE LET cur == scMap[sc]
-             ord == SeqRemoveFirst(cur.order, uri)
-             ps  == cur.pendingSet \ {uri}
-         IN IF Len(ord) = 0 THEN MapDel(scMap, sc)
-            ELSE MapPut(scMap, sc, [order |-> ord, pendingSet |-> ps])
+ScopePend(scMap, sc) ==
+    IF sc \in DOMAIN scMap THEN scMap[sc].pending ELSE 0
 
 Init ==
     /\ pc = 1
-    /\ generation = 0
-    /\ files = [u \in {} |-> NoData]
-    /\ scopes = [s \in {} |-> NoData]
-    /\ symbolsCount = 0
-    /\ usesCount = 0
-    /\ stringsCount = 0
+    /\ IL!Init
     /\ mismatch = FALSE
 
 Step ==
     /\ pc <= Len(Trace)
     /\ LET ev == Trace[pc]
            op == ev.op
-       IN IF op = "begin" THEN
-              IF ~ev.ok THEN
-                  \* On failed Begin, Go state must remain completely unchanged!
-                  /\ mismatch' = (mismatch \/ ev.gen # generation \/ ev.files # Cardinality(DOMAIN files))
-                  /\ pc' = pc + 1
-                  /\ UNCHANGED <<generation, files, scopes, symbolsCount, usesCount, stringsCount>>
-              ELSE
-                  LET uri == ev.uri
-                      sc == ev.scope
-                      rev == ev.rev
-                      uriLen == ev.uriLen
-                      scLen == ev.scopeLen
-                      hasE == uri \in DOMAIN files
-                      old == IF hasE THEN files[uri] ELSE [scope |-> Nil, revision |-> 0, serial |-> 0, hasData |-> FALSE, dataScope |-> Nil, symCount |-> 0, useCount |-> 0, dataBytes |-> 0]
-                      nextGen == generation + 1
-                      sc1 == IF hasE /\ old.scope # sc /\ (~old.hasData \/ old.dataScope # old.scope)
-                             THEN DetachSc(scopes, old.scope, uri) ELSE scopes
-                      sc2 == AttachSc(sc1, sc, uri, TRUE)
-                      sc3 == IF old.hasData /\ old.dataScope # sc THEN AttachSc(sc2, old.dataScope, uri, TRUE) ELSE sc2
-                      newE == [scope |-> sc, revision |-> rev, serial |-> nextGen,
-                               hasData |-> old.hasData, dataScope |-> old.dataScope,
-                               symCount |-> old.symCount, useCount |-> old.useCount, dataBytes |-> old.dataBytes]
-                      newFiles == MapPut(files, uri, newE)
-                      newStrs == (IF hasE THEN stringsCount - ev.oldScopeLen ELSE stringsCount + uriLen) + scLen
-                      scPend == IF sc \in DOMAIN sc3 THEN Cardinality(sc3[sc].pendingSet) ELSE 0
-                      okMatch ==
-                          /\ ev.gen = nextGen
-                          /\ ev.files = Cardinality(DOMAIN newFiles)
-                          /\ ev.scopePending = scPend
-                  IN /\ generation' = nextGen
-                     /\ files' = newFiles
-                     /\ scopes' = sc3
-                     /\ stringsCount' = newStrs
-                     /\ mismatch' = (mismatch \/ ~okMatch)
-                     /\ pc' = pc + 1
-                     /\ UNCHANGED <<symbolsCount, usesCount>>
+       IN IF op = "init" THEN
+              /\ pc' = pc + 1
+              /\ UNCHANGED <<generation, files, scopes, definitions, dependencies,
+                             symbolsCount, usesCount, stringsCount, changeErrFlag, mismatch>>
+          ELSE IF op = "begin" THEN
+              LET res == IL!EvalBegin(ev.uri, ev.scope, ev.rev)
+                  okMatch ==
+                      /\ ev.ok = res.ok
+                      /\ IF ~res.ok THEN
+                             /\ ev.errKind = res.errKind
+                             /\ ev.gen = generation
+                             /\ ev.files = Cardinality(DOMAIN files)
+                             /\ ev.symbolsCount = symbolsCount
+                             /\ ev.usesCount = usesCount
+                             /\ ev.stringsCount = stringsCount
+                         ELSE
+                             /\ ev.serial = res.serial
+                             /\ ev.gen = res.generation
+                             /\ ev.files = Cardinality(DOMAIN res.files)
+                             /\ ev.scopePending = ScopePend(res.scopes, ev.scope)
+                             /\ ev.symbolsCount = symbolsCount
+                             /\ ev.usesCount = usesCount
+                             /\ ev.stringsCount = res.stringsCount
+              IN /\ generation' = res.generation
+                 /\ files' = res.files
+                 /\ scopes' = res.scopes
+                 /\ stringsCount' = res.stringsCount
+                 /\ mismatch' = (mismatch \/ ~okMatch)
+                 /\ pc' = pc + 1
+                 /\ UNCHANGED <<definitions, dependencies, symbolsCount, usesCount, changeErrFlag>>
           ELSE IF op = "commit" THEN
-              IF ~ev.ok THEN
-                  /\ mismatch' = (mismatch \/ ev.gen # generation \/ ev.files # Cardinality(DOMAIN files))
-                  /\ pc' = pc + 1
-                  /\ UNCHANGED <<generation, files, scopes, symbolsCount, usesCount, stringsCount>>
-              ELSE
-                  LET uri == ev.uri
-                      hasE == uri \in DOMAIN files
-                      old == files[uri]
-                      nextGen == generation + 1
-                      sc1 == IF old.hasData /\ old.dataScope # old.scope THEN DetachSc(scopes, old.dataScope, uri) ELSE scopes
-                      sc2 == AttachSc(sc1, old.scope, uri, FALSE)
-                      newSyms == (IF old.hasData THEN symbolsCount - old.symCount ELSE symbolsCount) + ev.symCount
-                      newUses == (IF old.hasData THEN usesCount - old.useCount ELSE usesCount) + ev.useCount
-                      newStrs == (IF old.hasData THEN stringsCount - old.dataBytes ELSE stringsCount) + ev.dataBytes
-                      newE == [scope |-> old.scope, revision |-> old.revision, serial |-> 0,
-                               hasData |-> TRUE, dataScope |-> old.scope,
-                               symCount |-> ev.symCount, useCount |-> ev.useCount, dataBytes |-> ev.dataBytes]
-                      newFiles == MapPut(files, uri, newE)
-                      scPend == IF old.scope \in DOMAIN sc2 THEN Cardinality(sc2[old.scope].pendingSet) ELSE 0
-                      okMatch ==
-                          /\ hasE
-                          /\ old.serial # 0
-                          /\ ev.gen = nextGen
-                          /\ ev.files = Cardinality(DOMAIN newFiles)
-                          /\ ev.scopePending = scPend
-                  IN /\ generation' = nextGen
-                     /\ files' = newFiles
-                     /\ scopes' = sc2
-                     /\ symbolsCount' = newSyms
-                     /\ usesCount' = newUses
-                     /\ stringsCount' = newStrs
-                     /\ mismatch' = (mismatch \/ ~okMatch)
-                     /\ pc' = pc + 1
+              LET t == [owner |-> ev.ticketOwner, uri |-> ev.ticketUri, serial |-> ev.ticketSerial]
+                  res == IL!EvalCommit(t, ev.facts)
+                  okMatch ==
+                      /\ ev.ok = res.ok
+                      /\ IF ~res.ok THEN
+                             /\ ev.errKind = res.errKind
+                             /\ ev.gen = generation
+                             /\ ev.files = Cardinality(DOMAIN files)
+                             /\ ev.symbolsCount = symbolsCount
+                             /\ ev.usesCount = usesCount
+                             /\ ev.stringsCount = stringsCount
+                         ELSE
+                             /\ ev.gen = res.generation
+                             /\ ev.files = Cardinality(DOMAIN res.files)
+                             /\ ev.scopePending = ScopePend(res.scopes, res.files[t.uri].scope)
+                             /\ ev.symbolsCount = res.symbolsCount
+                             /\ ev.usesCount = res.usesCount
+                             /\ ev.stringsCount = res.stringsCount
+                             /\ ev.semanticChanged = res.semanticChanged
+                             /\ Range(ev.affected) = res.affected
+                             /\ res.contractOK
+              IN /\ generation' = res.generation
+                 /\ files' = res.files
+                 /\ scopes' = res.scopes
+                 /\ definitions' = res.definitions
+                 /\ dependencies' = res.dependencies
+                 /\ symbolsCount' = res.symbolsCount
+                 /\ usesCount' = res.usesCount
+                 /\ stringsCount' = res.stringsCount
+                 /\ changeErrFlag' = (changeErrFlag \/ ~res.contractOK)
+                 /\ mismatch' = (mismatch \/ ~okMatch)
+                 /\ pc' = pc + 1
           ELSE IF op = "reuse" THEN
-              IF ~ev.ok THEN
-                  /\ mismatch' = (mismatch \/ ev.gen # generation)
-                  /\ pc' = pc + 1
-                  /\ UNCHANGED <<generation, files, scopes, symbolsCount, usesCount, stringsCount>>
-              ELSE
-                  LET uri == ev.uri
-                      old == files[uri]
-                      nextGen == generation + 1
-                      sc2 == AttachSc(scopes, old.scope, uri, FALSE)
-                      newFiles == MapPut(files, uri, [old EXCEPT !.serial = 0])
-                      scPend == IF old.scope \in DOMAIN sc2 THEN Cardinality(sc2[old.scope].pendingSet) ELSE 0
-                      okMatch ==
-                          /\ uri \in DOMAIN files
-                          /\ old.serial # 0
-                          /\ old.hasData /\ old.dataScope = old.scope
-                          /\ ev.gen = nextGen
-                          /\ ev.scopePending = scPend
-                  IN /\ generation' = nextGen
-                     /\ files' = newFiles
-                     /\ scopes' = sc2
-                     /\ mismatch' = (mismatch \/ ~okMatch)
-                     /\ pc' = pc + 1
-                     /\ UNCHANGED <<symbolsCount, usesCount, stringsCount>>
+              LET t == [owner |-> ev.ticketOwner, uri |-> ev.ticketUri, serial |-> ev.ticketSerial]
+                  res == IL!EvalReuse(t)
+                  okMatch ==
+                      /\ ev.ok = res.ok
+                      /\ IF ~res.ok THEN
+                             /\ ev.errKind = res.errKind
+                             /\ ev.gen = generation
+                             /\ ev.files = Cardinality(DOMAIN files)
+                             /\ ev.symbolsCount = symbolsCount
+                             /\ ev.usesCount = usesCount
+                             /\ ev.stringsCount = stringsCount
+                         ELSE
+                             /\ ev.gen = res.generation
+                             /\ ev.files = Cardinality(DOMAIN res.files)
+                             /\ ev.scopePending = ScopePend(res.scopes, res.files[t.uri].scope)
+                             /\ ev.symbolsCount = symbolsCount
+                             /\ ev.usesCount = usesCount
+                             /\ ev.stringsCount = stringsCount
+                             /\ ev.semanticChanged = res.semanticChanged
+                             /\ Range(ev.affected) = res.affected
+              IN /\ generation' = res.generation
+                 /\ files' = res.files
+                 /\ scopes' = res.scopes
+                 /\ mismatch' = (mismatch \/ ~okMatch)
+                 /\ pc' = pc + 1
+                 /\ UNCHANGED <<definitions, dependencies, symbolsCount, usesCount, stringsCount, changeErrFlag>>
           ELSE IF op = "remove" THEN
-              IF ev.uri \notin DOMAIN files THEN
-                  /\ mismatch' = (mismatch \/ ev.gen # generation \/ ev.files # Cardinality(DOMAIN files))
-                  /\ pc' = pc + 1
-                  /\ UNCHANGED <<generation, files, scopes, symbolsCount, usesCount, stringsCount>>
-              ELSE
-                  LET uri == ev.uri
-                      old == files[uri]
-                      nextGen == generation + 1
-                      sc1 == IF old.hasData /\ old.dataScope # old.scope THEN DetachSc(scopes, old.dataScope, uri) ELSE scopes
-                      sc2 == DetachSc(sc1, old.scope, uri)
-                      newFiles == MapDel(files, uri)
-                      newSyms == IF old.hasData THEN symbolsCount - old.symCount ELSE symbolsCount
-                      newUses == IF old.hasData THEN usesCount - old.useCount ELSE usesCount
-                      newStrs == (IF old.hasData THEN stringsCount - old.dataBytes ELSE stringsCount) - (ev.uriLen + ev.oldScopeLen)
-                      okMatch ==
-                          /\ ev.gen = nextGen
-                          /\ ev.files = Cardinality(DOMAIN newFiles)
-                  IN /\ generation' = nextGen
-                     /\ files' = newFiles
-                     /\ scopes' = sc2
-                     /\ symbolsCount' = newSyms
-                     /\ usesCount' = newUses
-                     /\ stringsCount' = newStrs
-                     /\ mismatch' = (mismatch \/ ~okMatch)
-                     /\ pc' = pc + 1
+              LET res == IL!EvalRemove(ev.uri)
+                  okMatch ==
+                      /\ ev.ok = res.ok
+                      /\ ev.gen = res.generation
+                      /\ ev.files = Cardinality(DOMAIN res.files)
+                      /\ ev.symbolsCount = res.symbolsCount
+                      /\ ev.usesCount = res.usesCount
+                      /\ ev.stringsCount = res.stringsCount
+                      /\ ev.semanticChanged = res.semanticChanged
+                      /\ Range(ev.affected) = res.affected
+              IN /\ generation' = res.generation
+                 /\ files' = res.files
+                 /\ scopes' = res.scopes
+                 /\ definitions' = res.definitions
+                 /\ dependencies' = res.dependencies
+                 /\ symbolsCount' = res.symbolsCount
+                 /\ usesCount' = res.usesCount
+                 /\ stringsCount' = res.stringsCount
+                 /\ mismatch' = (mismatch \/ ~okMatch)
+                 /\ pc' = pc + 1
+                 /\ UNCHANGED changeErrFlag
           ELSE
               /\ mismatch' = TRUE
               /\ pc' = pc + 1
-              /\ UNCHANGED <<generation, files, scopes, symbolsCount, usesCount, stringsCount>>
+              /\ UNCHANGED <<generation, files, scopes, definitions, dependencies,
+                             symbolsCount, usesCount, stringsCount, changeErrFlag>>
 
 Done == pc > Len(Trace) /\ UNCHANGED vars
-
 Next == Step \/ Done
-
 Spec == Init /\ [][Next]_vars
 
 TraceConformsInv == ~mismatch
+
+ModelInvariantsInv ==
+    /\ IL!CapacityConservationInv
+    /\ IL!ScopeMembershipInv
+    /\ IL!LinksConsistencyInv
+    /\ IL!TicketAndFreshnessInv
 
 =============================================================================

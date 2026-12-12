@@ -77,67 +77,101 @@ Init ==
     /\ publishedRevs = {}
     /\ revCollision = FALSE
 
+\* Pure authoritative transition evaluators shared with trace/DocumentsTraceValidate.tla via INSTANCE.
+
 \* Go: workspace/documents.go:L60-L81 Open(uri, text)
-Open(uri, txt) ==
+EvalOpen(uri, txt) ==
     LET admitted == (uri \in DOMAIN entries) \/ (Cardinality(DOMAIN entries) < LimEntries)
         alreadyOpen == (uri \in DOMAIN entries) /\ entries[uri].open.present
         fits == txt.len <= LimFileBytes /\ txt.len <= LimOpenBytes - openBytes
-    IN IF ~admitted \/ alreadyOpen \/ ~fits \/ serial >= MaxSerial THEN
-           UNCHANGED vars
+        noChange(ek, nextSer) ==
+            [ok |-> FALSE, errKind |-> ek, rev |-> 0, serial |-> nextSer,
+             openBytes |-> openBytes, entries |-> entries, maxDiskRev |-> maxDiskRev,
+             publishedRevs |-> publishedRevs, revCollision |-> revCollision]
+    IN IF ~admitted THEN noChange("ErrLimit", serial)
+       ELSE IF alreadyOpen THEN noChange("ErrOverlay", serial)
+       ELSE IF ~fits \/ serial >= MaxSerial THEN noChange("ErrLimit", serial)
        ELSE
-           \* Note Go L72-L79: d.next() increments serial BEFORE source.New UTF-8 check!
+           \* Go L72-L79: d.next() increments serial BEFORE source.New UTF-8 check!
            LET nextSer == serial + 1
-           IN IF ~txt.utf8 THEN
-                  /\ serial' = nextSer
-                  /\ UNCHANGED <<openBytes, entries, maxDiskRev, publishedRevs, revCollision>>
+           IN IF ~txt.utf8 THEN noChange("ErrUTF8", nextSer)
               ELSE
                   LET snap == SomeOpen(nextSer, txt.len)
-                  IN /\ serial' = nextSer
-                     /\ openBytes' = openBytes + txt.len
-                     /\ entries' = MapPut(entries, uri, [read |-> 0, open |-> snap])
-                     /\ publishedRevs' = publishedRevs \cup {nextSer}
-                     /\ revCollision' = (revCollision \/ (nextSer \in publishedRevs) \/ (txt.len > LimFileBytes))
-                     /\ UNCHANGED maxDiskRev
+                  IN [ok |-> TRUE, errKind |-> Nil, rev |-> nextSer, serial |-> nextSer,
+                      openBytes |-> openBytes + txt.len,
+                      entries |-> MapPut(entries, uri, [read |-> 0, open |-> snap]),
+                      maxDiskRev |-> maxDiskRev,
+                      publishedRevs |-> publishedRevs \cup {nextSer},
+                      revCollision |-> (revCollision \/ (nextSer \in publishedRevs) \/ (txt.len > LimFileBytes))]
+
+Open(uri, txt) ==
+    LET res == EvalOpen(uri, txt)
+    IN /\ serial' = res.serial
+       /\ openBytes' = res.openBytes
+       /\ entries' = res.entries
+       /\ maxDiskRev' = res.maxDiskRev
+       /\ publishedRevs' = res.publishedRevs
+       /\ revCollision' = res.revCollision
 
 \* Go: workspace/documents.go:L82-L109 Change(uri, base, changes)
-Change(uri, baseRev, batch) ==
+EvalChange(uri, baseRev, batch) ==
     LET isOpen == (uri \in DOMAIN entries) /\ entries[uri].open.present
-    IN IF ~isOpen \/ entries[uri].open.rev # baseRev THEN
-           UNCHANGED vars
+        noChange(ek, nextSer) ==
+            [ok |-> FALSE, errKind |-> ek, rev |-> 0, finalSize |-> 0, serial |-> nextSer,
+             openBytes |-> openBytes, entries |-> entries, maxDiskRev |-> maxDiskRev,
+             publishedRevs |-> publishedRevs, revCollision |-> revCollision]
+    IN IF ~isOpen \/ entries[uri].open.rev # baseRev THEN noChange("ErrStale", serial)
        ELSE
            LET cur == entries[uri].open
                avail == Min(LimFileBytes, LimOpenBytes - (openBytes - cur.len))
                chk == CheckChangeSeq(batch, 1, cur.len, avail)
-           IN IF ~chk.ok \/ serial >= MaxSerial THEN
-                  UNCHANGED vars
+           IN IF ~chk.ok THEN noChange(chk.err, serial)
+              ELSE IF serial >= MaxSerial THEN noChange("ErrLimit", serial)
               ELSE
                   LET nextSer == serial + 1
-                  IN IF ~AllStepsUTF8(batch) THEN
-                         /\ serial' = nextSer
-                         /\ UNCHANGED <<openBytes, entries, maxDiskRev, publishedRevs, revCollision>>
+                  IN IF ~AllStepsUTF8(batch) THEN noChange("ErrUTF8", nextSer)
                      ELSE
                          LET snap == SomeOpen(nextSer, chk.finalSize)
-                         IN /\ serial' = nextSer
-                            /\ openBytes' = openBytes + (chk.finalSize - cur.len)
-                            /\ entries' = MapPut(entries, uri, [read |-> 0, open |-> snap])
-                            /\ publishedRevs' = publishedRevs \cup {nextSer}
-                            /\ revCollision' = (revCollision \/ (nextSer \in publishedRevs) \/ (chk.finalSize > LimFileBytes))
-                            /\ UNCHANGED maxDiskRev
+                         IN [ok |-> TRUE, errKind |-> Nil, rev |-> nextSer, finalSize |-> chk.finalSize,
+                             serial |-> nextSer,
+                             openBytes |-> openBytes + (chk.finalSize - cur.len),
+                             entries |-> MapPut(entries, uri, [read |-> 0, open |-> snap]),
+                             maxDiskRev |-> maxDiskRev,
+                             publishedRevs |-> publishedRevs \cup {nextSer},
+                             revCollision |-> (revCollision \/ (nextSer \in publishedRevs) \/ (chk.finalSize > LimFileBytes))]
+
+Change(uri, baseRev, batch) ==
+    LET res == EvalChange(uri, baseRev, batch)
+    IN /\ serial' = res.serial
+       /\ openBytes' = res.openBytes
+       /\ entries' = res.entries
+       /\ maxDiskRev' = res.maxDiskRev
+       /\ publishedRevs' = res.publishedRevs
+       /\ revCollision' = res.revCollision
 
 \* Go: workspace/documents.go:L119-L134 BeginRead(uri)
-BeginRead(uri) ==
+\* Single serial allocated in BeginRead (authoritative upstream contract).
+EvalBeginRead(uri) ==
     LET admitted == (uri \in DOMAIN entries) \/ (Cardinality(DOMAIN entries) < LimEntries)
         isOpen == (uri \in DOMAIN entries) /\ entries[uri].open.present
-    IN IF ~admitted \/ serial >= MaxSerial \/ isOpen THEN
-           UNCHANGED vars
+        noChange(ek) ==
+            [ok |-> FALSE, errKind |-> ek, readRev |-> 0, serial |-> serial, entries |-> entries]
+    IN IF ~admitted THEN noChange("ErrLimit")
+       ELSE IF isOpen THEN noChange("ErrOverlay")
+       ELSE IF serial >= MaxSerial THEN noChange("ErrLimit")
        ELSE
            LET nextSer == serial + 1
-           IN /\ serial' = nextSer
-              /\ entries' = MapPut(entries, uri, [read |-> nextSer, open |-> NoOpen])
-              /\ UNCHANGED <<openBytes, maxDiskRev, publishedRevs, revCollision>>
+           IN [ok |-> TRUE, errKind |-> Nil, readRev |-> nextSer, serial |-> nextSer,
+               entries |-> MapPut(entries, uri, [read |-> nextSer, open |-> NoOpen])]
+
+BeginRead(uri) ==
+    LET res == EvalBeginRead(uri)
+    IN /\ serial' = res.serial
+       /\ entries' = res.entries
+       /\ UNCHANGED <<openBytes, maxDiskRev, publishedRevs, revCollision>>
 
 \* Go: workspace/documents.go:L135-L147 PublishRead(ticket, text)
-PublishRead(t, txt) ==
+EvalPublishRead(t, txt) ==
     LET valid ==
             /\ t.owner = OwnerSelf
             /\ t.uri \in DOMAIN entries
@@ -145,50 +179,73 @@ PublishRead(t, txt) ==
             /\ t.read # 0
             /\ entries[t.uri].read = t.read
     IN IF ~valid THEN
-           UNCHANGED vars
+           [ok |-> FALSE, errKind |-> "ErrStale", rev |-> 0, entries |-> entries,
+            maxDiskRev |-> maxDiskRev, publishedRevs |-> publishedRevs, revCollision |-> revCollision]
        ELSE
            \* Valid ticket is ALWAYS deleted from entries even on ErrLimit / ErrUTF8!
            LET nextEntries == MapDel(entries, t.uri)
-           IN IF txt.len > LimFileBytes \/ ~txt.utf8 THEN
-                  /\ entries' = nextEntries
-                  /\ UNCHANGED <<serial, openBytes, maxDiskRev, publishedRevs, revCollision>>
+           IN IF txt.len > LimFileBytes THEN
+                  [ok |-> FALSE, errKind |-> "ErrLimit", rev |-> 0, entries |-> nextEntries,
+                   maxDiskRev |-> maxDiskRev, publishedRevs |-> publishedRevs, revCollision |-> revCollision]
+              ELSE IF ~txt.utf8 THEN
+                  [ok |-> FALSE, errKind |-> "ErrUTF8", rev |-> 0, entries |-> nextEntries,
+                   maxDiskRev |-> maxDiskRev, publishedRevs |-> publishedRevs, revCollision |-> revCollision]
               ELSE
-                  /\ entries' = nextEntries
-                  /\ maxDiskRev' = [maxDiskRev EXCEPT ![t.uri] = Max(maxDiskRev[t.uri], t.read)]
-                  /\ publishedRevs' = publishedRevs \cup {t.read}
-                  /\ revCollision' = (revCollision \/ (t.read \in publishedRevs) \/ (txt.len > LimFileBytes))
-                  /\ UNCHANGED <<serial, openBytes>>
+                  [ok |-> TRUE, errKind |-> Nil, rev |-> t.read, entries |-> nextEntries,
+                   maxDiskRev |-> [maxDiskRev EXCEPT ![t.uri] = Max(maxDiskRev[t.uri], t.read)],
+                   publishedRevs |-> publishedRevs \cup {t.read},
+                   revCollision |-> (revCollision \/ (t.read \in publishedRevs) \/ (txt.len > LimFileBytes))]
+
+PublishRead(t, txt) ==
+    LET res == EvalPublishRead(t, txt)
+    IN /\ entries' = res.entries
+       /\ maxDiskRev' = res.maxDiskRev
+       /\ publishedRevs' = res.publishedRevs
+       /\ revCollision' = res.revCollision
+       /\ UNCHANGED <<serial, openBytes>>
 
 \* Go: workspace/documents.go:L148-L157 DiscardRead(ticket)
-DiscardRead(t) ==
+EvalDiscardRead(t) ==
     LET valid ==
             /\ t.owner = OwnerSelf
             /\ t.uri \in DOMAIN entries
             /\ ~entries[t.uri].open.present
             /\ t.read # 0
             /\ entries[t.uri].read = t.read
-    IN IF ~valid THEN
-           UNCHANGED vars
-       ELSE
-           /\ entries' = MapDel(entries, t.uri)
-           /\ UNCHANGED <<serial, openBytes, maxDiskRev, publishedRevs, revCollision>>
+    IN IF ~valid THEN [ok |-> FALSE, entries |-> entries]
+       ELSE [ok |-> TRUE, entries |-> MapDel(entries, t.uri)]
+
+DiscardRead(t) ==
+    LET res == EvalDiscardRead(t)
+    IN /\ entries' = res.entries
+       /\ UNCHANGED <<serial, openBytes, maxDiskRev, publishedRevs, revCollision>>
 
 \* Go: workspace/documents.go:L158-L164 Invalidate(uri)
+EvalInvalidate(uri) ==
+    IF uri \in DOMAIN entries /\ ~entries[uri].open.present
+    THEN [entries |-> MapDel(entries, uri)]
+    ELSE [entries |-> entries]
+
 Invalidate(uri) ==
-    IF uri \in DOMAIN entries /\ ~entries[uri].open.present THEN
-        /\ entries' = MapDel(entries, uri)
-        /\ UNCHANGED <<serial, openBytes, maxDiskRev, publishedRevs, revCollision>>
-    ELSE UNCHANGED vars
+    LET res == EvalInvalidate(uri)
+    IN /\ entries' = res.entries
+       /\ UNCHANGED <<serial, openBytes, maxDiskRev, publishedRevs, revCollision>>
 
 \* Go: workspace/documents.go:L165-L174 Close(uri)
-Close(uri) ==
+EvalClose(uri) ==
     IF uri \in DOMAIN entries THEN
         LET e == entries[uri]
             wasOpen == e.open.present
-        IN /\ openBytes' = IF wasOpen THEN openBytes - e.open.len ELSE openBytes
-           /\ entries' = MapDel(entries, uri)
-           /\ UNCHANGED <<serial, maxDiskRev, publishedRevs, revCollision>>
-    ELSE UNCHANGED vars
+        IN [ok |-> wasOpen,
+            openBytes |-> IF wasOpen THEN openBytes - e.open.len ELSE openBytes,
+            entries |-> MapDel(entries, uri)]
+    ELSE [ok |-> FALSE, openBytes |-> openBytes, entries |-> entries]
+
+Close(uri) ==
+    LET res == EvalClose(uri)
+    IN /\ openBytes' = res.openBytes
+       /\ entries' = res.entries
+       /\ UNCHANGED <<serial, maxDiskRev, publishedRevs, revCollision>>
 
 Next ==
     \/ \E u \in URIs, txt \in TextInputs : Open(u, txt)

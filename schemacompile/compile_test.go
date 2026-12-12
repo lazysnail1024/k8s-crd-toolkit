@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"net/url"
 	"strings"
 	"sync"
@@ -590,4 +591,232 @@ func FuzzCompileMatchesStandard(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestDuplicateRefLastKeyWins(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "pending-then-root-self",
+			raw:  `{"type":"object","properties":{"x":{"$ref":"#/$defs/A","$ref":"#"}},"$defs":{"A":{"type":"string"}}}`,
+		},
+		{
+			name: "defs-pending-then-compiled",
+			raw:  `{"$defs":{"B":{"type":"integer"},"C":{"$ref":"#/$defs/A","$ref":"#/$defs/B"},"A":{"type":"string"}},"$ref":"#/$defs/C"}`,
+		},
+		{
+			name: "pending-missing-then-compiled",
+			raw:  `{"$defs":{"B":{"type":"integer"},"C":{"$ref":"#/$defs/Missing","$ref":"#/$defs/B"}},"$ref":"#/$defs/C"}`,
+		},
+		{
+			name: "root-pending-before-defs-then-compiled-after-defs",
+			raw:  `{"$ref":"#/$defs/A","$defs":{"A":{"type":"string"},"B":{"type":"integer"}},"$ref":"#/$defs/B"}`,
+		},
+	}
+	probes := []any{
+		"abc",
+		json.Number("42"),
+		map[string]any{"x": map[string]any{}},
+		map[string]any{"x": "abc"},
+		map[string]any{},
+	}
+	cache := NewCache()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			url := "urn:test:dupref:" + tc.name
+			want, werr := fallbackCompile(url, []byte(tc.raw))
+			if werr != nil {
+				t.Fatalf("fallbackCompile failed unexpectedly: %v", werr)
+			}
+			got, err := Compile(url, []byte(tc.raw))
+			if err != nil {
+				t.Fatalf("Compile failed: %v", err)
+			}
+			gotDedup, err := CompileWithOptions(url, []byte(tc.raw), Options{DeduplicateSubtrees: true})
+			if err != nil {
+				t.Fatalf("CompileWithOptions(dedup) failed: %v", err)
+			}
+			gotCached, err := cache.Compile(url, []byte(tc.raw))
+			if err != nil {
+				t.Fatalf("cache.Compile failed: %v", err)
+			}
+			for _, p := range probes {
+				wv := want.Validate(p) == nil
+				if gv := got.Validate(p) == nil; gv != wv {
+					t.Fatalf("Compile mismatch on %#v: got=%v want=%v", p, gv, wv)
+				}
+				if dv := gotDedup.Validate(p) == nil; dv != wv {
+					t.Fatalf("CompileWithOptions(dedup) mismatch on %#v: got=%v want=%v", p, dv, wv)
+				}
+				if cv := gotCached.Validate(p) == nil; cv != wv {
+					t.Fatalf("cache.Compile mismatch on %#v: got=%v want=%v", p, cv, wv)
+				}
+			}
+		})
+	}
+}
+
+func TestURLAndIDValidationParity(t *testing.T) {
+	badURLs := []struct {
+		name string
+		url  string
+	}{
+		{"nul-ctrl", "http://example.com/\x00"},
+		{"lf-ctrl", "http://example.com/\n"},
+		{"del-ctrl", "http://example.com/\x7f"},
+		{"bad-port", "http://example.com:badport/schema.json"},
+		{"malformed-ipv6", "http://[::1/schema.json"},
+		{"builtin-meta-2020", "https://json-schema.org/draft/2020-12/schema"},
+		{"builtin-meta-draft7", "http://json-schema.org/draft-07/schema"},
+		{"builtin-meta-latest", "https://json-schema.org/schema"},
+	}
+	raw := []byte(`{"type":"string"}`)
+	doc := map[string]any{"type": "string"}
+	for _, tc := range badURLs {
+		t.Run("url/"+tc.name, func(t *testing.T) {
+			_, wantErr := fallbackCompile(tc.url, raw)
+			if wantErr == nil {
+				t.Fatalf("expected jsonschema/v6 to reject URL %q", tc.url)
+			}
+			if _, err := Compile(tc.url, raw); err == nil {
+				t.Fatalf("Compile accepted URL %q that jsonschema/v6 rejected (%v)", tc.url, wantErr)
+			}
+			if _, err := CompileValue(tc.url, doc); err == nil {
+				t.Fatalf("CompileValue accepted URL %q that jsonschema/v6 rejected (%v)", tc.url, wantErr)
+			}
+		})
+	}
+
+	badIDs := []struct {
+		name string
+		id   string
+	}{
+		{"bad-port", "http://example.com:badport/s.json"},
+		{"malformed-ipv6", "http://[::1/s.json"},
+		{"invalid-ipv6", "http://[not-ipv6]/s.json"},
+		{"backslash", `a\b`},
+		{"leading-colon", ":missing-scheme"},
+		{"colon-in-first-seg", "1:bad-first-seg"},
+	}
+	for _, tc := range badIDs {
+		t.Run("id/"+tc.name, func(t *testing.T) {
+			idJSON, _ := json.Marshal(tc.id)
+			sraw := []byte(`{"$id":` + string(idJSON) + `,"type":"string"}`)
+			sdoc := map[string]any{"$id": tc.id, "type": "string"}
+			_, wantErr := fallbackCompile("urn:test:badid", sraw)
+			if wantErr == nil {
+				t.Fatalf("expected jsonschema/v6 to reject $id %q", tc.id)
+			}
+			if _, err := Compile("urn:test:badid", sraw); err == nil {
+				t.Fatalf("Compile accepted $id %q that jsonschema/v6 rejected (%v)", tc.id, wantErr)
+			}
+			if _, err := CompileValue("urn:test:badid", sdoc); err == nil {
+				t.Fatalf("CompileValue accepted $id %q that jsonschema/v6 rejected (%v)", tc.id, wantErr)
+			}
+		})
+	}
+}
+
+func TestDifferentialCompileVsJSONSchemaV6(t *testing.T) {
+	rng := rand.New(rand.NewPCG(2026, 7004))
+	leaves := []string{
+		`{"type":"string","minLength":1,"maxLength":6}`,
+		`{"type":"integer","minimum":0,"maximum":10}`,
+		`{"type":"number","multipleOf":0.5}`,
+		`{"type":["string","null"]}`,
+		`{"enum":["a","b",1,true,null]}`,
+		`{"const":"a"}`,
+		`{"type":"boolean"}`,
+		`true`,
+		`false`,
+		`{"$ref":"#/$defs/leaf~1a%20b"}`,
+		`{"$ref":"#/$defs/cyc"}`,
+	}
+	urls := []string{
+		"urn:diff:schema",
+		"https://example.com/schemas/v1.json",
+		"http://localhost:8080/crd.json",
+		"file:///tmp/crd.json",
+		"http://example.com:bad/x",
+		"http://[::1/x",
+		"https://json-schema.org/draft/2020-12/schema",
+	}
+	probes := []any{
+		nil, true, false, "", "a", "ab", "toolongstring",
+		json.Number("0"), json.Number("1"), json.Number("2.5"), json.Number("-1"),
+		[]any{"a", json.Number("1")},
+		map[string]any{"p0": "a", "p1": json.Number("2")},
+		map[string]any{"p0": "a", "extra": true},
+		map[string]any{},
+	}
+	cache := NewCache()
+	for i := range 120 {
+		u := urls[i%len(urls)]
+		if i >= 20 {
+			u = fmt.Sprintf("https://example.com/diff/%d.json", i)
+		}
+		var sb strings.Builder
+		sb.WriteString(`{"type":"object","properties":{`)
+		nProps := 1 + rng.IntN(3)
+		for p := range nProps {
+			if p > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `"p%d":`, p)
+			switch rng.IntN(4) {
+			case 0:
+				sb.WriteString(leaves[rng.IntN(len(leaves))])
+			case 1:
+				sb.WriteString(`{"anyOf":[` + leaves[rng.IntN(len(leaves))] + `,` + leaves[rng.IntN(len(leaves))] + `]}`)
+			case 2:
+				sb.WriteString(`{"oneOf":[` + leaves[rng.IntN(len(leaves))] + `,` + leaves[rng.IntN(len(leaves))] + `]}`)
+			case 3:
+				sb.WriteString(`{"type":"array","prefixItems":[` + leaves[rng.IntN(len(leaves))] + `],"items":` + leaves[rng.IntN(len(leaves))] + `}`)
+			}
+		}
+		sb.WriteString(`}`)
+		if rng.IntN(2) == 0 {
+			sb.WriteString(`,"additionalProperties":false`)
+		}
+		if rng.IntN(3) == 0 {
+			sb.WriteString(`,"required":["p0"]`)
+		}
+		sb.WriteString(`,"$defs":{"leaf/a b":{"type":"string"},"cyc":{"type":"object","properties":{"next":{"$ref":"#/$defs/cyc"}}}}}`)
+
+		raw := []byte(sb.String())
+		want, werr := fallbackCompile(u, raw)
+		got, gerr := Compile(u, raw)
+		gotDedup, derr := CompileWithOptions(u, raw, Options{DeduplicateSubtrees: true})
+		gotCached, cerr := cache.Compile(u, raw)
+
+		var dec any
+		if uerr := json.Unmarshal(raw, &dec); uerr != nil {
+			t.Fatalf("case %d: unmarshal generated schema: %v", i, uerr)
+		}
+		valDec, _ := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+		gotVal, verr := CompileValue(u, valDec)
+
+		if (gerr == nil) != (werr == nil) || (derr == nil) != (werr == nil) ||
+			(cerr == nil) != (werr == nil) || (verr == nil) != (werr == nil) {
+			t.Fatalf("case %d url=%q: err parity mismatch want=%v got=%v dedup=%v cache=%v val=%v",
+				i, u, werr, gerr, derr, cerr, verr)
+		}
+		if werr != nil {
+			continue
+		}
+		assertSchemaLocationsMatch(t, fmt.Sprintf("diff/%d", i), got, want, map[*jsonschema.Schema]bool{})
+		assertSchemaLocationsMatch(t, fmt.Sprintf("diffVal/%d", i), gotVal, want, map[*jsonschema.Schema]bool{})
+		for _, p := range probes {
+			ww := want.Validate(p) == nil
+			if (got.Validate(p) == nil) != ww ||
+				(gotDedup.Validate(p) == nil) != ww ||
+				(gotCached.Validate(p) == nil) != ww ||
+				(gotVal.Validate(p) == nil) != ww ||
+				schemavalidate.Valid(got, p) != ww {
+				t.Fatalf("case %d val=%#v: validation mismatch vs jsonschema/v6 (%v)", i, p, ww)
+			}
+		}
+	}
 }

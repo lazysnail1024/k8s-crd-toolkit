@@ -1780,6 +1780,9 @@ func (w *prepWalk) branchAllowsKey(b cursorBranch, key string, parentVal any, de
 				}
 				continue
 			}
+			if child.canonHops > 0 && !w.visitCost(depth+pn.closureDepth[k]+1+child.canonHops, child.canonHops) {
+				return false
+			}
 			if !w.checkZeroPathAllowed(child.canon, childVal, depth+pn.closureDepth[k]+1+child.canonHops) {
 				return false
 			}
@@ -1817,7 +1820,7 @@ func (c Cursor) AllowsKey(ctx context.Context, key string, limits Limits) (bool,
 					target := child.canon
 					if !target.closureHasUnions && !target.closureCyclic && !target.closureUnsupported &&
 						c.depth+1+child.canonHops+target.closureMaxDepth <= maxDepth &&
-						maxWork >= child.canonHops+len(target.closure) {
+						maxWork >= 1+child.canonHops+len(target.closure) {
 						return !target.closureBoolFalse, nil
 					}
 				}

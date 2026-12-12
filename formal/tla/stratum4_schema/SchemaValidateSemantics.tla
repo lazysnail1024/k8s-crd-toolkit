@@ -7,39 +7,53 @@
  *   - Kleene 3-valued fast evaluator eval(s, v, memo, depth) -> (valid, ok)
  *   - Memo keying: (schemaID, ptr, tagged = 2*len | isSlice) for maps and
  *     non-empty slices; no memoization for primitives or empty slices;
- *     cache written ONLY when ok = TRUE (no cycle pollution).
+ *     cache written ONLY when ok = TRUE (no cycle/unsupported pollution).
  *   - Depth cutoff maxEvalDepth (scaled 200 -> MaxEvalDepth = 3) falling back
  *     to reference validator (with ref-cycle detection -> invalid).
- *   - DraftVersion handling: 0 < DraftVersion < 2019 ignores $ref siblings;
- *     DraftVersion = 0 synthetic schemas treated as Draft 2020-12 by
- *     schemavalidate (validate.go:L406, L642) vs Draft-04 by jsonschema/v6!
- *   - AnyOf 3-valued disjunction (unknown + true = true; unknown + false = unknown),
- *     OneOf exact-1 short-circuit (>1 -> false, any unknown -> unknown),
- *     Contains + MinContains=0, PrefixItems + Items2020, AdditionalProperties.
+ *   - Structured DraftVersion-based keyword gating matching validate.go:L406 & L642:
+ *       * RefIgnoresSiblings(draft) == draft < 2019 (Draft 0/4/6/7 ignore $ref siblings;
+ *         Draft 2019/2020 evaluate siblings)
+ *       * UsesDraft2020Items(draft) == draft >= 2020 (Draft 2020 uses prefixItems/items2020;
+ *         Draft 0/4/6/7/2019 use legacy items/additionalItems)
+ *   - AnyOf 3-valued disjunction (unknown \/ true = true; unknown \/ false = unknown),
+ *     OneOf exact-1 short-circuit (>1 -> false, any unknown -> unknown).
  *)
 EXTENDS Integers, Sequences, FiniteSets, ToolkitCommon
 
 CONSTANTS
-    MaxEvalDepth,       \* 3 (scaled from 200)
-    FixSyntheticDraft0  \* FALSE = exact Go validate.go:L406; TRUE = align synthetic DraftVersion=0
+    MaxEvalDepth       \* 3 (scaled from 200)
 
 Nil == "NIL"
 
-\* Schema IDs in a bounded graph covering all key constructs:
-\*   "S_LeafStr":   type=string
-\*   "S_LeafInt":   type=integer
-\*   "S_Unsup":     has Format (forces ok=FALSE fallback)
-\*   "S_Cycle":     $ref -> "S_Cycle" (self-cycle, triggers depth fallback)
-\*   "S_ObjShared": type=object, required={"k"}, properties={k: S_LeafStr}, addl=false
-\*   "S_AnyOf":     anyOf=[S_Unsup, S_ObjShared] (tests Kleene unknown \/ true = true!)
-\*   "S_OneOf":     oneOf=[S_ObjShared, S_LeafInt]
-\*   "S_OneOfDup":  oneOf=[S_ObjShared, S_ObjShared] (2 matches -> false)
-\*   "S_Arr":       type=array, prefixItems=[S_LeafStr], items2020=S_LeafInt, contains=S_LeafInt, minContains=0
-\*   "S_Draft0Ref": DraftVersion=0, $ref -> "S_LeafStr", minLength=10 (tests DraftVersion==0 vs jsonschema/v6!)
-\*   "S_Draft7Ref": DraftVersion=7, $ref -> "S_LeafStr", minLength=10 (ignores sibling minLength!)
-SchemaIDs ==
-    {"S_LeafStr", "S_LeafInt", "S_Unsup", "S_Cycle", "S_ObjShared",
-     "S_AnyOf", "S_OneOf", "S_OneOfDup", "S_Arr", "S_Draft0Ref", "S_Draft7Ref"}
+\* Structured DraftVersion gating rules (matching Go schemavalidate/validate.go:L406, L642
+\* and github.com/santhosh-tekuri/jsonschema/v6 validator.go):
+RefIgnoresSiblings(draft) == draft < 2019
+UsesDraft2020Items(draft) == draft >= 2020
+
+\* Structured schema catalog parameterized by DraftVersion \in {0, 7, 2019, 2020}:
+SchemaDefs ==
+    [
+        S_LeafStr      |-> [kind |-> "type",   draft |-> 2020, wantType |-> "str"],
+        S_LeafInt      |-> [kind |-> "type",   draft |-> 2020, wantType |-> "int"],
+        S_Unsup        |-> [kind |-> "unsup",  draft |-> 2020],
+        S_Cycle        |-> [kind |-> "cycle",  draft |-> 2020],
+        S_ObjShared    |-> [kind |-> "obj",    draft |-> 2020],
+        S_AnyOf        |-> [kind |-> "anyOf",  draft |-> 2020],
+        S_OneOf        |-> [kind |-> "oneOf",  draft |-> 2020],
+        S_OneOfDup     |-> [kind |-> "oneOfD", draft |-> 2020],
+        \* $ref + sibling const="only" across all draft tiers (0, 7, 2019, 2020)
+        S_Draft0Ref    |-> [kind |-> "refSib", draft |-> 0,    target |-> "S_LeafStr", sibVal |-> "only"],
+        S_Draft7Ref    |-> [kind |-> "refSib", draft |-> 7,    target |-> "S_LeafStr", sibVal |-> "only"],
+        S_Draft2019Ref |-> [kind |-> "refSib", draft |-> 2019, target |-> "S_LeafStr", sibVal |-> "only"],
+        S_Draft2020Ref |-> [kind |-> "refSib", draft |-> 2020, target |-> "S_LeafStr", sibVal |-> "only"],
+        \* Array tuple keywords gated by DraftVersion < 2020 vs >= 2020:
+        \*   legacy items=[S_LeafStr] + additionalItems=S_LeafInt vs prefixItems=[S_LeafInt] + items2020=S_LeafStr
+        S_ArrDraft0    |-> [kind |-> "arr",    draft |-> 0],
+        S_ArrDraft2019 |-> [kind |-> "arr",    draft |-> 2019],
+        S_ArrDraft2020 |-> [kind |-> "arr",    draft |-> 2020]
+    ]
+
+SchemaIDs == DOMAIN SchemaDefs
 
 \* Immutable test document values with explicit pointer identities (ptr=0 for primitives/empty slice)
 DocValues ==
@@ -51,10 +65,12 @@ DocValues ==
         [kind |-> "obj", ptr |-> 11, fields |-> [k |-> [kind |-> "int", val |-> 1, ptr |-> 0]]],
         [kind |-> "obj", ptr |-> 12, fields |-> [k |-> [kind |-> "str", val |-> "only", ptr |-> 0],
                                                  x |-> [kind |-> "int", val |-> 1, ptr |-> 0]]],
-        \* Non-empty array and sub-slice sharing ptr=20 with different len!
+        \* Non-empty arrays and sub-slices sharing ptr=20 with different len!
         [kind |-> "arr", ptr |-> 20, elems |-> <<[kind |-> "str", val |-> "only", ptr |-> 0],
                                                  [kind |-> "int", val |-> 1, ptr |-> 0]>>],
         [kind |-> "arr", ptr |-> 20, elems |-> <<[kind |-> "str", val |-> "only", ptr |-> 0]>>],
+        [kind |-> "arr", ptr |-> 21, elems |-> <<[kind |-> "int", val |-> 1, ptr |-> 0],
+                                                 [kind |-> "str", val |-> "only", ptr |-> 0]>>],
         \* Empty array (ptr=0 -> never memoized)
         [kind |-> "arr", ptr |-> 0, elems |-> <<>>]
     }
@@ -69,103 +85,109 @@ MemoKey(sid, v) ==
     THEN [s |-> sid, ptr |-> v.ptr, tagged |-> 2 * Cardinality(DOMAIN v.fields)]
     ELSE [s |-> sid, ptr |-> v.ptr, tagged |-> 2 * Len(v.elems) + 1]
 
-\* Reference jsonschema/v6 validator with explicit ref-cycle set
+\* Reference jsonschema/v6 validator with explicit ref-cycle set and DraftVersion keyword gating
 RECURSIVE RefEval(_, _, _)
 RefEval(sid, v, seen) ==
     IF <<sid, v>> \in seen THEN FALSE \* jsonschema/v6 kind.RefCycle -> invalid
     ELSE LET nxt == seen \cup {<<sid, v>>}
-         IN CASE sid = "S_LeafStr" -> v.kind = "str"
-              [] sid = "S_LeafInt" -> v.kind = "int"
-              [] sid = "S_Unsup"   -> (v.kind = "str" /\ v.val = "only")
-              [] sid = "S_Cycle"   -> RefEval("S_Cycle", v, nxt)
-              [] sid = "S_ObjShared" ->
+             def == SchemaDefs[sid]
+         IN CASE def.kind = "type"   -> v.kind = def.wantType
+              [] def.kind = "unsup"  -> (v.kind = "str" /\ v.val = "only")
+              [] def.kind = "cycle"  -> RefEval("S_Cycle", v, nxt)
+              [] def.kind = "obj"    ->
                    /\ v.kind = "obj"
                    /\ "k" \in DOMAIN v.fields
                    /\ \A fk \in DOMAIN v.fields :
                         IF fk = "k" THEN RefEval("S_LeafStr", v.fields[fk], nxt) ELSE FALSE
-              [] sid = "S_AnyOf" ->
+              [] def.kind = "anyOf"  ->
                    RefEval("S_Unsup", v, nxt) \/ RefEval("S_ObjShared", v, nxt)
-              [] sid = "S_OneOf" ->
+              [] def.kind = "oneOf"  ->
                    (RefEval("S_ObjShared", v, nxt) /\ ~RefEval("S_LeafInt", v, nxt))
                    \/ (~RefEval("S_ObjShared", v, nxt) /\ RefEval("S_LeafInt", v, nxt))
-              [] sid = "S_OneOfDup" ->
-                   FALSE \* two identical branches match 0 or 2 times, never 1
-              [] sid = "S_Arr" ->
+              [] def.kind = "oneOfD" -> FALSE
+              [] def.kind = "refSib" ->
+                   LET r == RefEval(def.target, v, nxt)
+                   IN IF RefIgnoresSiblings(def.draft) THEN r
+                      ELSE r /\ (v.kind = "str" /\ v.val = def.sibVal)
+              [] def.kind = "arr"    ->
                    /\ v.kind = "arr"
-                   /\ (Len(v.elems) >= 1 => RefEval("S_LeafStr", v.elems[1], nxt))
-                   /\ \A i \in 2..Len(v.elems) : RefEval("S_LeafInt", v.elems[i], nxt)
-                   \* contains with minContains=0 always passes regardless of match count!
-              [] sid = "S_Draft0Ref" ->
-                   \* jsonschema/v6 checks DraftVersion < 2019 (0 < 2019 is TRUE -> ignores sibling const!)
-                   RefEval("S_LeafStr", v, nxt)
-              [] sid = "S_Draft7Ref" ->
-                   RefEval("S_LeafStr", v, nxt)
+                   /\ IF UsesDraft2020Items(def.draft) THEN
+                          \* Draft 2020-12: prefixItems=[S_LeafInt], items2020=S_LeafStr
+                          /\ (Len(v.elems) >= 1 => RefEval("S_LeafInt", v.elems[1], nxt))
+                          /\ \A i \in 2..Len(v.elems) : RefEval("S_LeafStr", v.elems[i], nxt)
+                      ELSE
+                          \* Draft < 2020 (including 0, 7, 2019): items=[S_LeafStr], additionalItems=S_LeafInt
+                          /\ (Len(v.elems) >= 1 => RefEval("S_LeafStr", v.elems[1], nxt))
+                          /\ \A i \in 2..Len(v.elems) : RefEval("S_LeafInt", v.elems[i], nxt)
               [] OTHER -> FALSE
 
-\* Exact Go schemavalidate/validate.go:L305-L509 tri-state evaluator returning [valid, ok, memo]
+\* Exact Go schemavalidate/validate.go:L305-L690 tri-state evaluator returning [valid, ok, memo]
 RECURSIVE FastEval(_, _, _, _)
 FastEval(sid, v, memo, depth) ==
     IF depth > MaxEvalDepth THEN [valid |-> FALSE, ok |-> FALSE, memo |-> memo]
-    ELSE IF sid = "S_Unsup" THEN [valid |-> FALSE, ok |-> FALSE, memo |-> memo]
-    ELSE IF CanMemo(v) /\ MemoKey(sid, v) \in DOMAIN memo THEN
-         [valid |-> memo[MemoKey(sid, v)], ok |-> TRUE, memo |-> memo]
-    ELSE LET res ==
-             CASE sid = "S_LeafStr" ->
-                    [valid |-> v.kind = "str", ok |-> TRUE, memo |-> memo]
-               [] sid = "S_LeafInt" ->
-                    [valid |-> v.kind = "int", ok |-> TRUE, memo |-> memo]
-               [] sid = "S_Cycle" ->
-                    FastEval("S_Cycle", v, memo, depth + 1)
-               [] sid = "S_ObjShared" ->
-                    IF v.kind # "obj" \/ "k" \notin DOMAIN v.fields THEN
-                        [valid |-> FALSE, ok |-> TRUE, memo |-> memo]
-                    ELSE IF DOMAIN v.fields # {"k"} THEN
-                        [valid |-> FALSE, ok |-> TRUE, memo |-> memo]
-                    ELSE FastEval("S_LeafStr", v.fields["k"], memo, depth + 1)
-               [] sid = "S_AnyOf" ->
-                    \* Go validate.go:L453-L473 Kleene 3-valued disjunction
-                    LET r1 == FastEval("S_Unsup", v, memo, depth + 1)
-                    IN IF r1.ok /\ r1.valid THEN r1
-                       ELSE LET r2 == FastEval("S_ObjShared", v, r1.memo, depth + 1)
-                            IN IF r2.ok /\ r2.valid THEN [valid |-> TRUE, ok |-> TRUE, memo |-> r2.memo]
-                               ELSE IF ~r1.ok \/ ~r2.ok THEN [valid |-> FALSE, ok |-> FALSE, memo |-> r2.memo]
-                               ELSE [valid |-> FALSE, ok |-> TRUE, memo |-> r2.memo]
-               [] sid = "S_OneOf" ->
-                    LET r1 == FastEval("S_ObjShared", v, memo, depth + 1)
-                    IN IF ~r1.ok THEN r1
-                       ELSE LET r2 == FastEval("S_LeafInt", v, r1.memo, depth + 1)
-                            IN IF ~r2.ok THEN r2
-                               ELSE LET cnt == (IF r1.valid THEN 1 ELSE 0) + (IF r2.valid THEN 1 ELSE 0)
-                                    IN [valid |-> cnt = 1, ok |-> TRUE, memo |-> r2.memo]
-               [] sid = "S_OneOfDup" ->
-                    LET r1 == FastEval("S_ObjShared", v, memo, depth + 1)
-                    IN IF ~r1.ok THEN r1
-                       ELSE LET r2 == FastEval("S_ObjShared", v, r1.memo, depth + 1)
-                            IN IF ~r2.ok THEN r2
-                               ELSE LET cnt == (IF r1.valid THEN 1 ELSE 0) + (IF r2.valid THEN 1 ELSE 0)
-                                    IN [valid |-> cnt = 1, ok |-> TRUE, memo |-> r2.memo]
-               [] sid = "S_Arr" ->
-                    IF v.kind # "arr" THEN [valid |-> FALSE, ok |-> TRUE, memo |-> memo]
-                    ELSE LET okPrefix == IF Len(v.elems) >= 1
-                                         THEN FastEval("S_LeafStr", v.elems[1], memo, depth + 1)
-                                         ELSE [valid |-> TRUE, ok |-> TRUE, memo |-> memo]
-                         IN IF ~okPrefix.ok \/ ~okPrefix.valid THEN okPrefix
-                            ELSE IF Len(v.elems) >= 2 THEN
-                                FastEval("S_LeafInt", v.elems[2], okPrefix.memo, depth + 1)
-                            ELSE okPrefix
-               [] sid = "S_Draft0Ref" ->
-                    \* Go validate.go:L406: `if s.DraftVersion > 0 && s.DraftVersion < 2019`
-                    \* When FixSyntheticDraft0 = FALSE, DraftVersion=0 evaluates sibling minLength=10!
-                    LET r1 == FastEval("S_LeafStr", v, memo, depth + 1)
-                    IN IF ~r1.ok THEN r1
-                       ELSE IF FixSyntheticDraft0 THEN r1
-                       ELSE [valid |-> r1.valid /\ (v.kind = "str" /\ v.val = "only"), ok |-> TRUE, memo |-> r1.memo]
-               [] sid = "S_Draft7Ref" ->
-                    FastEval("S_LeafStr", v, memo, depth + 1)
-               [] OTHER -> [valid |-> FALSE, ok |-> FALSE, memo |-> memo]
-         IN IF CanMemo(v) /\ res.ok
-            THEN [res EXCEPT !.memo = MapPut(res.memo, MemoKey(sid, v), res.valid)]
-            ELSE res
+    ELSE LET def == SchemaDefs[sid]
+         IN IF def.kind = "unsup" THEN [valid |-> FALSE, ok |-> FALSE, memo |-> memo]
+            ELSE IF CanMemo(v) /\ MemoKey(sid, v) \in DOMAIN memo THEN
+                 [valid |-> memo[MemoKey(sid, v)], ok |-> TRUE, memo |-> memo]
+            ELSE LET res ==
+                     CASE def.kind = "type" ->
+                            [valid |-> v.kind = def.wantType, ok |-> TRUE, memo |-> memo]
+                       [] def.kind = "cycle" ->
+                            FastEval("S_Cycle", v, memo, depth + 1)
+                       [] def.kind = "obj" ->
+                            IF v.kind # "obj" \/ "k" \notin DOMAIN v.fields THEN
+                                [valid |-> FALSE, ok |-> TRUE, memo |-> memo]
+                            ELSE IF DOMAIN v.fields # {"k"} THEN
+                                [valid |-> FALSE, ok |-> TRUE, memo |-> memo]
+                            ELSE FastEval("S_LeafStr", v.fields["k"], memo, depth + 1)
+                       [] def.kind = "anyOf" ->
+                            \* Go validate.go:L453-L473 Kleene 3-valued disjunction
+                            LET r1 == FastEval("S_Unsup", v, memo, depth + 1)
+                            IN IF r1.ok /\ r1.valid THEN r1
+                               ELSE LET r2 == FastEval("S_ObjShared", v, r1.memo, depth + 1)
+                                    IN IF r2.ok /\ r2.valid THEN [valid |-> TRUE, ok |-> TRUE, memo |-> r2.memo]
+                                       ELSE IF ~r1.ok \/ ~r2.ok THEN [valid |-> FALSE, ok |-> FALSE, memo |-> r2.memo]
+                                       ELSE [valid |-> FALSE, ok |-> TRUE, memo |-> r2.memo]
+                       [] def.kind = "oneOf" ->
+                            LET r1 == FastEval("S_ObjShared", v, memo, depth + 1)
+                            IN IF ~r1.ok THEN r1
+                               ELSE LET r2 == FastEval("S_LeafInt", v, r1.memo, depth + 1)
+                                    IN IF ~r2.ok THEN r2
+                                       ELSE LET cnt == (IF r1.valid THEN 1 ELSE 0) + (IF r2.valid THEN 1 ELSE 0)
+                                            IN [valid |-> cnt = 1, ok |-> TRUE, memo |-> r2.memo]
+                       [] def.kind = "oneOfD" ->
+                            LET r1 == FastEval("S_ObjShared", v, memo, depth + 1)
+                            IN IF ~r1.ok THEN r1
+                               ELSE LET r2 == FastEval("S_ObjShared", v, r1.memo, depth + 1)
+                                    IN IF ~r2.ok THEN r2
+                                       ELSE LET cnt == (IF r1.valid THEN 1 ELSE 0) + (IF r2.valid THEN 1 ELSE 0)
+                                            IN [valid |-> cnt = 1, ok |-> TRUE, memo |-> r2.memo]
+                       [] def.kind = "refSib" ->
+                            LET r1 == FastEval(def.target, v, memo, depth + 1)
+                            IN IF ~r1.ok THEN r1
+                               ELSE IF RefIgnoresSiblings(def.draft) THEN r1
+                               ELSE IF ~r1.valid THEN [valid |-> FALSE, ok |-> TRUE, memo |-> r1.memo]
+                               ELSE [valid |-> (v.kind = "str" /\ v.val = def.sibVal), ok |-> TRUE, memo |-> r1.memo]
+                       [] def.kind = "arr" ->
+                            IF v.kind # "arr" THEN [valid |-> FALSE, ok |-> TRUE, memo |-> memo]
+                            ELSE IF UsesDraft2020Items(def.draft) THEN
+                                LET r1 == IF Len(v.elems) >= 1
+                                          THEN FastEval("S_LeafInt", v.elems[1], memo, depth + 1)
+                                          ELSE [valid |-> TRUE, ok |-> TRUE, memo |-> memo]
+                                IN IF ~r1.ok \/ ~r1.valid THEN r1
+                                   ELSE IF Len(v.elems) >= 2 THEN FastEval("S_LeafStr", v.elems[2], r1.memo, depth + 1)
+                                   ELSE r1
+                            ELSE
+                                LET r1 == IF Len(v.elems) >= 1
+                                          THEN FastEval("S_LeafStr", v.elems[1], memo, depth + 1)
+                                          ELSE [valid |-> TRUE, ok |-> TRUE, memo |-> memo]
+                                IN IF ~r1.ok \/ ~r1.valid THEN r1
+                                   ELSE IF Len(v.elems) >= 2 THEN FastEval("S_LeafInt", v.elems[2], r1.memo, depth + 1)
+                                   ELSE r1
+                       [] OTHER -> [valid |-> FALSE, ok |-> FALSE, memo |-> memo]
+                 IN IF CanMemo(v) /\ res.ok
+                    THEN [res EXCEPT !.memo = MapPut(res.memo, MemoKey(sid, v), res.valid)]
+                    ELSE res
 
 \* Public ValidMemo(sid, v, memo): falls back to RefEval when !ok
 ValidMemoCall(sid, v, memo) ==
@@ -175,7 +197,7 @@ ValidMemoCall(sid, v, memo) ==
 
 VARIABLES
     memo,        \* Shared *Memo across multi-call immutable validation pass
-    stepCount,   \* 0..3
+    stepCount,   \* 0..2
     lastGot,     \* BOOLEAN
     lastWant,    \* BOOLEAN
     lastSchema,  \* SchemaID
@@ -191,7 +213,6 @@ Init ==
     /\ lastSchema = Nil
     /\ lastVal = [kind |-> "none"]
 
-\* Execute a ValidMemo call reusing the same Memo across arbitrary (schema, subvalue) pairs
 CallValidMemo(sid, v) ==
     /\ stepCount < 2
     /\ LET r == ValidMemoCall(sid, v, memo)
@@ -203,7 +224,6 @@ CallValidMemo(sid, v) ==
           /\ lastSchema' = sid
           /\ lastVal' = v
 
-\* Reset() clears memo
 CallReset ==
     /\ stepCount < 2
     /\ DOMAIN memo # {}
@@ -219,9 +239,7 @@ Spec == Init /\ [][Next]_vars
 
 \* ==================== INVARIANTS ====================
 
-\* 1. ValidMemo must ALWAYS agree with reference (*jsonschema.Schema).Validate!
-\*    (Catches DraftVersion=0 synthetic schema divergence when FixSyntheticDraft0=FALSE,
-\*     and verifies Memo keying + Kleene 3-valued AnyOf + Cycle fallback across all pairs!)
+\* 1. ValidMemo must ALWAYS agree with reference (*jsonschema.Schema).Validate across all drafts and memo states.
 ValidMemoMatchesRefInv == lastGot = lastWant
 
 \* 2. Memo NEVER contains entries for cyclic or unsupported schemas (no fallback pollution).

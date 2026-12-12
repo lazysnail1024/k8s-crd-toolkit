@@ -10,16 +10,16 @@
  * excluded dirs, MaxDirectories, mid-batch cancellation, and Close.
  *
  * CONSTANT FixActivePrioritize:
- *   - FALSE (default): 1:1 exact translation of current Go code
- *     (workspace/scanner.go:L95-L99 calls s.pending.MoveToFront(el) even when
- *     el is currently s.active or s.paused and NOT in s.pending!)
- *   - TRUE: guards MoveToFront so it only moves nodes actually in s.pending,
- *     letting TLC exhaustively verify the rest of the state space for any other bugs.
+ *   - TRUE: 1:1 translation of current fixed Go code
+ *     (workspace/scanner.go:L96-L101 checks `if el.queued` before calling
+ *     `s.pending.MoveToFront(el)` so active/paused cursors are never moved).
+ *   - FALSE: ablation bug witness reproducing pre-fix T-15 (calling
+ *     `s.pending.MoveToFront(el)` even when `el` is active or paused).
  *)
 EXTENDS Integers, Sequences, FiniteSets, ToolkitCommon
 
 CONSTANTS
-    FixActivePrioritize,   \* FALSE = exact Go code; TRUE = verify rest of state space
+    FixActivePrioritize,   \* TRUE = current fixed Go code; FALSE = T-15 bug witness
     MaxDirs                \* 4
 
 Nil == "NIL"
@@ -290,8 +290,42 @@ NextStep ==
                       /\ UNCHANGED <<listHead, listTail, listLen, nodePrev, nodeNext, workPrio, inPending,
                                      paused, incomplete, closed, emittedSeq, steps>>
 
+\* Go: workspace/scanner.go:L160-L175, L188-L192 mid-batch context cancellation in Next()
+\* Returns partial Batch with Complete=FALSE (even if pending=0) without losing cursor state.
+CancelNext ==
+    /\ ~closed
+    /\ lastBatch.err # "Canceled"
+    /\ LET pend == listLen + (IF active.present THEN 1 ELSE 0) + (IF paused.present THEN 1 ELSE 0)
+       IN /\ lastBatch' = [done |-> (pend = 0), complete |-> FALSE, pending |-> pend, visited |-> 0, err |-> "Canceled"]
+          /\ UNCHANGED <<listHead, listTail, listLen, nodePrev, nodeNext, workPrio, seen, inPending,
+                         active, paused, incomplete, closed, emittedSeq, steps>>
+
+\* Go: workspace/scanner.go:L278-L289 Close() releases active/paused cursors, clears seen and pending.
+Close ==
+    /\ ~closed
+    /\ closed' = TRUE
+    /\ listHead' = Nil
+    /\ listTail' = Nil
+    /\ listLen' = 0
+    /\ nodePrev' = [d \in Dirs |-> Nil]
+    /\ nodeNext' = [d \in Dirs |-> Nil]
+    /\ seen' = [d \in Dirs |-> "ABSENT"]
+    /\ inPending' = {}
+    /\ active' = NoCursor
+    /\ paused' = NoCursor
+    /\ lastBatch' = [done |-> FALSE, complete |-> FALSE, pending |-> 0, visited |-> 0, err |-> "Closed"]
+    /\ UNCHANGED <<workPrio, incomplete, emittedSeq, steps>>
+
+\* Post-close idempotent Close(), Next(), or Prioritize() returning fs.ErrClosed leaves state unchanged.
+ClosedOp ==
+    /\ closed
+    /\ UNCHANGED vars
+
 Next ==
     \/ NextStep
+    \/ CancelNext
+    \/ Close
+    \/ ClosedOp
     \/ \E d \in ValidDirs : Prioritize(d)
 
 Spec == Init /\ [][Next]_vars
@@ -316,5 +350,10 @@ CandidatesUniqueInv ==
 \* 3. Sound completeness: whenever Complete=TRUE, EVERY expected file in the tree was discovered!
 SoundCompletenessInv ==
     lastBatch.complete => (Range(emittedSeq) = ExpectedFiles)
+
+\* 4. Close and cancellation safety: Close clears all cursors/pending; errors never report Complete=TRUE.
+ClosedAndCanceledSafetyInv ==
+    /\ closed => (listHead = Nil /\ listTail = Nil /\ listLen = 0 /\ ~active.present /\ ~paused.present /\ ~lastBatch.complete)
+    /\ (lastBatch.err # Nil) => ~lastBatch.complete
 
 =============================================================================

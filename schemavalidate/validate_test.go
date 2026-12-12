@@ -264,3 +264,79 @@ func BenchmarkMultiVersionValidMemo(b *testing.B) {
 		}
 	}
 }
+
+func TestDifferentialDraftVersionAndMemoParity(t *testing.T) {
+	strType := new(jsonschema.Types)
+	strType.Add("string")
+	intType := new(jsonschema.Types)
+	intType.Add("integer")
+	minTen := 10
+	leafStr := &jsonschema.Schema{Types: strType}
+	leafInt := &jsonschema.Schema{Types: intType}
+
+	schemas := []struct {
+		name string
+		sch  *jsonschema.Schema
+	}{
+		{
+			name: "draft4-ref-ignores-siblings",
+			sch:  compileTestSchema(t, `{"$schema":"http://json-schema.org/draft-04/schema#","$ref":"#/definitions/s","minLength":10,"definitions":{"s":{"type":"string"}}}`),
+		},
+		{
+			name: "draft7-ref-ignores-siblings",
+			sch:  compileTestSchema(t, `{"$schema":"http://json-schema.org/draft-07/schema#","$ref":"#/definitions/s","minLength":10,"definitions":{"s":{"type":"string"}}}`),
+		},
+		{
+			name: "draft2019-ref-enforces-siblings",
+			sch:  compileTestSchema(t, `{"$schema":"https://json-schema.org/draft/2019-09/schema","$ref":"#/$defs/s","minLength":10,"$defs":{"s":{"type":"string"}}}`),
+		},
+		{
+			name: "draft2020-ref-enforces-siblings",
+			sch:  compileTestSchema(t, `{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"#/$defs/s","minLength":10,"$defs":{"s":{"type":"string"}}}`),
+		},
+		{
+			name: "draft7-tuple-items-additionalItems",
+			sch:  compileTestSchema(t, `{"$schema":"http://json-schema.org/draft-07/schema#","type":"array","items":[{"type":"string"}],"additionalItems":{"type":"integer"}}`),
+		},
+		{
+			name: "draft2020-prefixItems-items",
+			sch:  compileTestSchema(t, `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"array","prefixItems":[{"type":"string"}],"items":{"type":"integer"}}`),
+		},
+		{
+			name: "synthetic-draft0-ref-ignores-siblings",
+			sch:  &jsonschema.Schema{DraftVersion: 0, Ref: leafStr, MinLength: &minTen},
+		},
+		{
+			name: "synthetic-draft0-legacy-items",
+			sch:  &jsonschema.Schema{DraftVersion: 0, Items: []*jsonschema.Schema{leafStr}, AdditionalItems: leafInt},
+		},
+	}
+
+	sharedArr := []any{"ok", json.Number("7"), "tail"}
+	probes := []any{
+		"short",
+		"long-enough-string",
+		json.Number("42"),
+		sharedArr[:1],
+		sharedArr[:2],
+		sharedArr[:3],
+		[]any{},
+		[]any{json.Number("1"), "two"},
+		map[string]any{"k": "v"},
+	}
+
+	memo := NewMemo()
+	for _, tc := range schemas {
+		t.Run(tc.name, func(t *testing.T) {
+			for i, v := range probes {
+				want := tc.sch.Validate(v) == nil
+				gotDirect := Valid(tc.sch, v)
+				gotMemo1 := ValidMemo(tc.sch, v, memo)
+				gotMemo2 := ValidMemo(tc.sch, v, memo)
+				if gotDirect != want || gotMemo1 != want || gotMemo2 != want {
+					t.Fatalf("probe[%d]=%#v: direct=%v memo1=%v memo2=%v want=%v", i, v, gotDirect, gotMemo1, gotMemo2, want)
+				}
+			}
+		})
+	}
+}

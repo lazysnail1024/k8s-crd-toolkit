@@ -321,7 +321,7 @@ jobs:
           f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a  ${cache_dir}/tla2tools.jar
           8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d  ${cache_dir}/CommunityModules-deps.jar
           EOF
-      - name: Run mandatory SANY, TLC model checking, trace conformance, and regression suite
+      - name: Run mandatory SANY, TLC model checking, trace conformance with negative controls, and regression suite
         shell: bash
         run: go -C tools/devtool run . formal-tla --output artifacts/formal-tla
       - name: Retain formal TLA+ evidence
