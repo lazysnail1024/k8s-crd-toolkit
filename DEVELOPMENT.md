@@ -31,6 +31,7 @@ go -C tools/devtool run . delivery --output artifacts/delivery
 go -C tools/devtool run . consumer-stage --stage properties
 go -C tools/devtool run . fuzz --seconds 60
 go -C tools/devtool run . downstream --verify-controls --output artifacts/downstream
+go -C tools/devtool run . formal-tla --output artifacts/formal-tla
 ```
 
 Public API signatures and invariants are hash-locked in [CONTRACT.md](CONTRACT.md). CI workflow definitions live in [.github/workflows/native.yml](.github/workflows/native.yml); release tags follow [VERSION](VERSION) and [RELEASE_NOTES.md](RELEASE_NOTES.md).

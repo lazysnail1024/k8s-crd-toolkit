@@ -110,11 +110,11 @@ func catch(fn func()) (err error) {
 }
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: devtool <snapshot|fuzz-seeds|native-consumer|consumer-stage|delivery|ablate|fuzz|downstream|verify-ci|lint-repo> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: devtool <snapshot|fuzz-seeds|native-consumer|consumer-stage|delivery|ablate|fuzz|downstream|formal-tla|verify-ci|lint-repo> [flags]")
 		os.Exit(2)
 	}
 	sub := os.Args[1]
-	fn := map[string]func([]string){"snapshot": cmdSnapshot, "fuzz-seeds": cmdFuzzSeeds, "native-consumer": cmdNativeConsumer, "consumer-stage": cmdConsumerStage, "delivery": cmdDelivery, "ablate": cmdAblate, "fuzz": cmdFuzz, "downstream": cmdDownstream, "verify-ci": cmdVerifyCI, "lint-repo": cmdLintRepo}[sub]
+	fn := map[string]func([]string){"snapshot": cmdSnapshot, "fuzz-seeds": cmdFuzzSeeds, "native-consumer": cmdNativeConsumer, "consumer-stage": cmdConsumerStage, "delivery": cmdDelivery, "ablate": cmdAblate, "fuzz": cmdFuzz, "downstream": cmdDownstream, "formal-tla": cmdFormalTLA, "verify-ci": cmdVerifyCI, "lint-repo": cmdLintRepo}[sub]
 	if err := catch(func() { require(fn != nil, "unknown subcommand %q", sub); fn(os.Args[2:]) }); err != nil {
 		fmt.Fprintf(os.Stderr, "devtool %s: %v\n", sub, err)
 		os.Exit(1)
@@ -461,7 +461,7 @@ func cmdVerifyCI(args []string) {
 	require(*inputsFlag != "" && *shaFlag != "" && *resultsFlag != "", "--inputs, --sha, and --results are required")
 	var needs map[string]struct{ Result string }
 	must(json.Unmarshal([]byte(*resultsFlag), &needs))
-	for _, job := range []string{"consumer", "index_regression", "delivery_regression", "properties", "fuzz", "downstream"} {
+	for _, job := range []string{"consumer", "index_regression", "delivery_regression", "properties", "fuzz", "downstream", "formal_tla"} {
 		require(needs[job].Result == "success", "required CI job %q did not succeed", job)
 	}
 	inputsDir := pick(filepath.IsAbs(*inputsFlag), *inputsFlag, filepath.Join(root, *inputsFlag))
@@ -490,6 +490,13 @@ func cmdVerifyCI(args []string) {
 		} else if role == "ablations" || strings.Contains(rel, "/ablations/") {
 			vc, _ := doc["variantCount"].(float64)
 			seenLanes["ablations"] = seenLanes["ablations"] || int(vc) == len(registeredAblations)
+		} else if role == "formal-tla" {
+			sany, _ := doc["sanyPassed"].(float64)
+			tlc, _ := doc["tlcPassed"].(float64)
+			traces, _ := doc["tracePassed"].(float64)
+			findings, _ := doc["findingPassed"].(float64)
+			require(int(sany) >= 19 && int(tlc) >= 23 && int(traces) >= 3 && int(findings) >= 18, "formal-tla report %s incomplete", rf)
+			seenLanes["formal-tla"] = true
 		} else if stage == "index" || stage == "workspace" {
 			seenLanes[stage+"-race"] = true
 		} else if stage == "probes" || stage == "properties" {
@@ -501,7 +508,7 @@ func cmdVerifyCI(args []string) {
 	for _, plat := range []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64"} {
 		require(nativePlat[plat] && seedPlat[plat], "missing passing reports for %s", plat)
 	}
-	for _, lane := range []string{"index-race", "workspace-race", "probes", "ablations", "delivery", "properties", "fuzz", "downstream"} {
+	for _, lane := range []string{"index-race", "workspace-race", "probes", "ablations", "delivery", "properties", "fuzz", "downstream", "formal-tla"} {
 		require(seenLanes[lane], "missing passing Linux lane %s", lane)
 	}
 	os.Stdout.Write(encodeJSON(map[string]any{"passed": true, "sha": *shaFlag, "nativePlatforms": len(nativePlat), "seedPlatforms": len(seedPlat), "linuxLanes": len(seenLanes), "totalReports": total}, false))
@@ -841,4 +848,49 @@ func cmdFuzz(args []string) {
 	report := baseReport(root, "fuzz")
 	report["go"], report["budgetSeconds"], report["campaigns"] = strings.TrimSpace(runCmd(root, env, 15*time.Second, goBin, "version").Stdout), *secondsFlag, results
 	finishReport(outDir, report, map[string]any{"passed": allPassed, "campaigns": len(results), "budgetSeconds": *secondsFlag}, allPassed, pick(allPassed, "", "one or more fuzz campaigns failed"), "fuzz")
+}
+func cmdFormalTLA(args []string) {
+	root, outDir, _ := parseCommonFlags("formal-tla", "artifacts/formal-tla", args, nil)
+	started, goBin, env := time.Now(), goExe(), goRunEnv(map[string]string{"TOOLKIT_REQUIRE_TLA": "1"})
+	steps, completed, skipped := []stepRecord{}, map[string]bool{}, []string{}
+	sanyPassed, tlcPassed, tracePassed, findingPassed := 0, 0, 0, 0
+	runErr := catch(func() {
+		st := runChecked(&steps, root, env, 22*time.Minute, goBin, "test", "-json", "-race", "-count=1", "-timeout=20m", "./formal/tla")
+		for _, line := range strings.Split(st.Stdout, "\n") {
+			var ev struct{ Action, Test string }
+			if json.Unmarshal([]byte(strings.TrimSpace(line)), &ev) != nil || ev.Test == "" {
+				continue
+			}
+			if ev.Action == "skip" {
+				skipped = append(skipped, ev.Test)
+			} else if ev.Action == "pass" {
+				completed[ev.Test] = true
+			}
+		}
+		require(len(skipped) == 0, "formal-tla tests must not be skipped: %v", skipped)
+		for _, req := range []string{"TestSANYAllModules", "TestTLCModelSuite", "TestTraceConformanceIndex", "TestTraceConformanceDocuments", "TestTraceConformanceWorkQueue"} {
+			require(completed[req], "missing required passing test %s", req)
+		}
+		for name := range completed {
+			switch {
+			case strings.HasPrefix(name, "TestSANYAllModules/"):
+				sanyPassed++
+			case strings.HasPrefix(name, "TestTLCModelSuite/"):
+				tlcPassed++
+			case name == "TestTraceConformanceIndex" || name == "TestTraceConformanceDocuments" || name == "TestTraceConformanceWorkQueue":
+				tracePassed++
+			case strings.HasPrefix(name, "TestFinding_T") && !strings.Contains(name, "/"):
+				findingPassed++
+			}
+		}
+		require(sanyPassed >= 19, "expected >= 19 SANY modules passed, got %d", sanyPassed)
+		require(tlcPassed >= 23, "expected >= 23 TLC models passed, got %d", tlcPassed)
+		require(tracePassed == 3, "expected 3 trace conformance suites passed, got %d", tracePassed)
+		require(findingPassed >= 18, "expected >= 18 finding regression tests passed, got %d", findingPassed)
+	})
+	errStr := pick(runErr != nil, fmt.Sprint(runErr), "")
+	report := baseReport(root, "formal-tla")
+	report["sanyPassed"], report["tlcPassed"], report["tracePassed"], report["findingPassed"] = sanyPassed, tlcPassed, tracePassed, findingPassed
+	report["completed"], report["skipped"], report["steps"], report["elapsedSeconds"] = slices.Sorted(maps.Keys(completed)), skipped, steps, time.Since(started).Seconds()
+	finishReport(outDir, report, map[string]any{"passed": runErr == nil, "sanyPassed": sanyPassed, "tlcPassed": tlcPassed, "tracePassed": tracePassed, "findingPassed": findingPassed, "error": errStr}, runErr == nil, errStr, "formal-tla")
 }

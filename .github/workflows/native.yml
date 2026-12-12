@@ -282,10 +282,61 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  formal_tla:
+    name: Formal TLA+ verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CC: gcc-13
+      CGO_ENABLED: '1'
+      GOWORK: 'off'
+      GOTOOLCHAIN: local
+      TOOLKIT_REQUIRE_TLA: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          check-latest: false
+          cache: true
+      - name: Install pinned TLA+ toolchain and verify SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "${JAVA_HOME_21_X64:-}" && -x "${JAVA_HOME_21_X64}/bin/java" ]]; then
+            echo "JAVA_BIN=${JAVA_HOME_21_X64}/bin/java" >> "$GITHUB_ENV"
+            "${JAVA_HOME_21_X64}/bin/java" -version
+          else
+            java -version
+          fi
+          cache_dir="${HOME}/.cache/k8s-crd-toolkit-tla"
+          mkdir -p "$cache_dir"
+          curl -fsSL --retry 3 -o "${cache_dir}/tla2tools.jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
+          curl -fsSL --retry 3 -o "${cache_dir}/CommunityModules-deps.jar" \
+            "https://github.com/tlaplus/CommunityModules/releases/download/202612012002/CommunityModules-deps.jar"
+          sha256sum -c <<EOF
+          f2f243b0a8207e164e7291ef14d0c1fae7be9c7ff00f3b613a72fc407ac4e22a  ${cache_dir}/tla2tools.jar
+          8271a0f6aeba89b4491c597a19ddf9c08e38405455d767af622d887892f4d71d  ${cache_dir}/CommunityModules-deps.jar
+          EOF
+      - name: Run mandatory SANY, TLC model checking, trace conformance, and regression suite
+        shell: bash
+        run: go -C tools/devtool run . formal-tla --output artifacts/formal-tla
+      - name: Retain formal TLA+ evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: toolkit-formal-tla-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/formal-tla/report.json
+          if-no-files-found: error
+          retention-days: 30
+
   required:
     name: Toolkit required
     if: always()
-    needs: [consumer, index_regression, delivery_regression, properties, fuzz, downstream]
+    needs: [consumer, index_regression, delivery_regression, properties, fuzz, downstream, formal_tla]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
