@@ -40,7 +40,7 @@ All `toolkit-design-8` public declarations, input/work/depth budgets, cancellati
 ### Formal verification suite (`formal/tla/`)
 
 - Added a full-codebase TLA+ specification and verification suite in [formal/tla/](formal/tla/README.md) covering all 9 public packages, `yamlview/internal/parser`, and end-to-end workspace/index coordination (19 TLA+ modules, 23 TLC configs including 7 historical `*_BugWitness.cfg` ablations, 3 Go-to-TLA+ NDJSON trace conformance validators, and 18 permanent Go regression tests in `formal/tla/findings_replay_test.go`).
-- Standard `go test ./...` executes all 18 Go regression tests without requiring Java or TLA+ JARs; setting `TOOLKIT_REQUIRE_TLA=1` runs full SANY, TLC, and NDJSON trace conformance checks with an out-of-repo toolchain.
+- Standard `go test ./...` executes all 18 Go regression tests without requiring Java or TLA+ JARs; setting `TOOLKIT_REQUIRE_TLA=1` or running `go -C tools/devtool run . formal-tla` enforces full SANY, TLC, and NDJSON trace conformance checks and is wired as a mandatory CI job (`formal_tla`) verified by `Toolkit required`.
 
 ### Verification
 
