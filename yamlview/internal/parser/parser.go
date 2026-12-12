@@ -220,7 +220,7 @@ func (p *workerPool) Parse(ctx context.Context, text string) (Node, error) {
 			defer cursor.Close()
 			return copyCursor(ctx, cursor, 0, true)
 		}
-		if err := p.submit(context.Background(), job); err != nil {
+		if err := p.submit(ctx, job); err != nil {
 			job.call.closeParser()
 			return Node{}, err
 		}

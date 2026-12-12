@@ -295,8 +295,9 @@ func indexQueryContextCases() {
 				})
 			}
 		}
+		writerErr := <-done
 		res, err := ci.SymbolsWithPrefixContext(bg, "scope", "", "", 260, 261)
-		chk(kv{"query-concurrent-no-mixed-generation", bgOK && <-done == nil}, kv{"query-concurrent-final-generation", err == nil && res.Complete && res.Work == 261 && len(res.Items) == 260 && res.Items[0].Revision == 100 && res.Items[0].Symbol.Name == "revision-100"})
+		chk(kv{"query-concurrent-no-mixed-generation", bgOK && writerErr == nil}, kv{"query-concurrent-final-generation", err == nil && res.Complete && res.Work == 261 && len(res.Items) == 260 && res.Items[0].Revision == 100 && res.Items[0].Symbol.Name == "revision-100"})
 	}
 	qm := generousIndex("query-membership")
 	for _, uri := range []source.URI{"file:///c", "file:///a", "file:///b"} {

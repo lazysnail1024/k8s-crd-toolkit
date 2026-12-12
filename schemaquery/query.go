@@ -894,7 +894,7 @@ func (w *walk) checkPathUncached(s *jsonschema.Schema, path []string, value, can
 			if !w.checkPath(c, path[1:], member(value, path[0]), cand, hasCand, depth+1, inUnion, false) {
 				return false
 			}
-		} else if closedAddl(s) {
+		} else if _, isArr := value.([]any); !isArr && closedAddl(s) {
 			return false
 		}
 	}
@@ -1018,7 +1018,7 @@ func (w *walk) typesUncached(s *jsonschema.Schema, path []string, value any, dep
 		if w.err != nil {
 			return 0, false
 		}
-	} else if closedAddl(s) {
+	} else if _, isArr := value.([]any); !isArr && closedAddl(s) {
 		return 0, true
 	}
 	if s.Ref != nil {
@@ -1069,6 +1069,9 @@ func (w *walk) shape(s *jsonschema.Schema, value any, active []string, depth int
 	if !w.inspect(s, depth, false) {
 		return false
 	}
+	if s.Bool != nil && !*s.Bool {
+		return false
+	}
 	switch v := value.(type) {
 	case map[string]any:
 		if len(s.Properties) > 0 || s.AdditionalProperties != nil {
@@ -1089,6 +1092,10 @@ func (w *walk) shape(s *jsonschema.Schema, value any, active []string, depth int
 						if !w.shape(c, cv, ca, depth+1) {
 							return false
 						}
+					default:
+						if c.Bool != nil && !*c.Bool {
+							return false
+						}
 					}
 				} else if closedAddl(s) {
 					return false
@@ -1096,7 +1103,7 @@ func (w *walk) shape(s *jsonschema.Schema, value any, active []string, depth int
 			}
 		}
 	case []any:
-		if len(s.PrefixItems) > 0 || s.Items2020 != nil || s.Items != nil || closedAddl(s) {
+		if len(s.PrefixItems) > 0 || s.Items2020 != nil || s.Items != nil {
 			for i, cv := range v {
 				if !w.visit(depth) {
 					return false
@@ -1114,9 +1121,11 @@ func (w *walk) shape(s *jsonschema.Schema, value any, active []string, depth int
 						if !w.shape(c, cv, ca, depth+1) {
 							return false
 						}
+					default:
+						if c.Bool != nil && !*c.Bool {
+							return false
+						}
 					}
-				} else if closedAddl(s) {
-					return false
 				}
 			}
 		}
@@ -1198,6 +1207,9 @@ func (w *walk) shapeGrouped(start, end int, value any, active []string, depth in
 		if !w.inspect(g.node, depth, false) {
 			return 0
 		}
+		if g.node.Bool != nil && !*g.node.Bool {
+			continue
+		}
 		alive |= g.mask
 	}
 	if alive == 0 {
@@ -1244,6 +1256,8 @@ func (w *walk) shapeGrouped(start, end int, value any, active []string, depth in
 					if recurse {
 						w.appendShapeGroup(mark, c, m)
 						covered |= m
+					} else if c.Bool != nil && !*c.Bool {
+						alive &^= m
 					}
 				} else if closedAddl(g.node) {
 					alive &^= m
@@ -1285,10 +1299,6 @@ func (w *walk) shapeGrouped(start, end int, value any, active []string, depth in
 			if g.node.Items2020 != nil {
 				hasArr = true
 				w.appendShapeGroup(itemMark, g.node.Items2020, m)
-			} else if closedAddl(g.node) && len(v) > 0 {
-				hasArr = true
-				uniform = false
-				break
 			}
 		}
 		itemEnd := len(w.shapeScratch)
@@ -1336,6 +1346,17 @@ func (w *walk) shapeGrouped(start, end int, value any, active []string, depth in
 							return 0
 						}
 					}
+				default:
+					for j := itemMark; j < itemEnd; j++ {
+						ig := w.shapeScratch[j]
+						if m := ig.mask & alive; m != 0 && ig.node.Bool != nil && !*ig.node.Bool {
+							alive &^= m
+						}
+					}
+					if alive == 0 {
+						w.shapeScratch = w.shapeScratch[:itemMark]
+						return 0
+					}
 				}
 			}
 			w.shapeScratch = w.shapeScratch[:itemMark]
@@ -1368,9 +1389,9 @@ func (w *walk) shapeGrouped(start, end int, value any, active []string, depth in
 						if recurse {
 							w.appendShapeGroup(mark, c, m)
 							covered |= m
+						} else if c.Bool != nil && !*c.Bool {
+							alive &^= m
 						}
-					} else if closedAddl(g.node) {
-						alive &^= m
 					}
 				}
 				if alive == 0 {

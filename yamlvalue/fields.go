@@ -121,19 +121,45 @@ func strictScalar(n *yamlv3.Node) (any, error) {
 	return strictScalarFast(n, true)
 }
 func strictScalarSlow(n *yamlv3.Node) (any, error) {
-	text := n.Value
 	if n.Style&yamlv3.TaggedStyle != 0 {
 		quoted, _ := json.Marshal(n.Value)
-		text = n.ShortTag() + " " + string(quoted)
+		text := n.ShortTag() + " " + string(quoted)
+		data, err := yaml.YAMLToJSONStrict([]byte(text))
+		if err != nil {
+			return nil, projErr("Scalar cannot be projected safely: " + err.Error())
+		}
+		value, err := decodeJSONNumber(data)
+		if err != nil {
+			return nil, err
+		}
+		switch value.(type) {
+		case map[string]any, []any:
+			return nil, projErr("Scalar decoding changed its structural kind")
+		}
+		return value, nil
 	}
-	data, err := yaml.YAMLToJSONStrict([]byte(text))
+	// An untagged plain scalar whose folded value contains a line break cannot
+	// match any YAML 1.1 non-string scalar (null, bool, int, float, timestamp);
+	// re-parsing it unquoted at column 0 would fold newlines or trigger YAML
+	// document/structure syntax (such as `---` or `- item`).
+	if strings.ContainsAny(n.Value, "\n\r") {
+		return n.Value, nil
+	}
+	// Wrap single-line plain scalars as a mapping value so document markers
+	// (`---`, `...`) are never misinterpreted as top-level document delimiters.
+	data, err := yaml.YAMLToJSONStrict([]byte("v: " + n.Value))
 	if err != nil {
 		return nil, projErr("Scalar cannot be projected safely: " + err.Error())
 	}
-	value, err := decodeJSONNumber(data)
+	wrapped, err := decodeJSONNumber(data)
 	if err != nil {
 		return nil, err
 	}
+	m, ok := wrapped.(map[string]any)
+	if !ok {
+		return nil, projErr("Scalar decoding changed its structural kind")
+	}
+	value := m["v"]
 	switch value.(type) {
 	case map[string]any, []any:
 		return nil, projErr("Scalar decoding changed its structural kind")

@@ -1,6 +1,6 @@
-# k8s-crd-toolkit v0.0.1-alpha.5
+# k8s-crd-toolkit v0.0.1-alpha.6
 
-The public alpha tag named by `VERSION` is delivered as a **Go module source dependency**; it contains no standalone executable. This tag uses the `toolkit-design-8` contract (backward compatible with all `toolkit-design-6` and `toolkit-design-7` declarations). This file describes the scope of the tag; for the current implementation on `main`, see the [README](README.md) and the [public contract](CONTRACT.md).
+The public alpha tag named by `VERSION` is delivered as a **Go module source dependency**; it contains no standalone executable. This tag keeps the `toolkit-design-8` contract unchanged (100% backward compatible with all `toolkit-design-6`, `toolkit-design-7`, and `toolkit-design-8` declarations). This file describes the scope of the tag; for the current implementation on `main`, see the [README](README.md) and the [public contract](CONTRACT.md).
 
 ## Capabilities
 
@@ -11,31 +11,40 @@ The public alpha tag named by `VERSION` is delivered as a **Go module source dep
 - Incremental definition/reference summaries, cancellable work-bounded symbol queries, stale-result rejection and dependency invalidation.
 - Authoritative open buffers, bounded work queues, batched directory discovery and reconciliation after a complete scan.
 
-## Changes since v0.0.1-alpha.4
+## Changes since v0.0.1-alpha.5
 
-### Public API additions (`toolkit-design-8`)
+### Contract and dependencies
 
-All existing `toolkit-design-6` and `toolkit-design-7` declarations, input/work/depth budgets, cancellation semantics, and module dependencies (`go.mod` / `go.sum`) remain unchanged:
+All `toolkit-design-8` public declarations, input/work/depth budgets, cancellation semantics, and module dependencies (`go.mod` / `go.sum`) remain unchanged.
 
+### Correctness, concurrency, and semantic-parity fixes (T-01 through T-18)
+
+- `workspace`:
+  - Fixed `Scanner.Prioritize` intrusive list corruption (`workspace/scanner.go`) by tracking `queued` membership on `directoryWork` so `MoveToFront` is never invoked on active or paused cursors outside the pending queue.
+- `yamlview` and `yamlview/internal/parser`:
+  - Changed out-of-range `Node.MemberAt` and `Node.ElementAt` calls (`yamlview/view.go`) to return zero values instead of panicking, matching [CONTRACT.md](CONTRACT.md).
+  - Fixed pure-Go fast-path parity (`yamlview/fastparse.go`) by bailing out on over-indented leading blank lines before block scalar content and enforcing `flowMinCol` minimum indentation across multiline flow collections and quoted scalars.
+  - Fixed parser worker-pool slice resubmission (`yamlview/internal/parser/parser.go`) to honor caller `ctx` so canceled requests do not block indefinitely under pool saturation.
+- `yamlvalue`:
+  - Added source-position detection for YAML non-specific `!` tags (`yamlvalue/project.go`) so `RejectExplicitTags: true` rejects `!`-tagged nodes without rejecting quoted `"!"`, and graph-mode scalar values (`! on`, `! 123`) project as strings matching `YAMLToJSONStrict`, while preserving the pinned mapping-key contract (`mapping-key-reject-! on`) and allocation budget.
+  - Fixed `strictScalarSlow` (`yamlvalue/fields.go`) to preserve multiline untagged plain scalars verbatim and wrap single-line scalars as mapping values so newlines and document markers (`---` / `...`) are never folded, truncated, or misparsed in graph mode.
+  - Aligned `fastProjectFromView` implicit simple-key length limits (`yamlvalue/fastproject.go`) by falling back to `YAMLToJSONStrict` at 1,000+ bytes to enforce the 1,024-byte YAML limit.
 - `schemacompile`:
-  - Added `Options{DeduplicateSubtrees bool}`, `CompileWithOptions`, and `(*Cache).CompileWithOptions` to let callers opt into single-pass prefix-indexed inline subtree deduplication on flattened multi-megabyte CRD schemas without `$defs` (retaining first-occurrence JSON Pointer `Location`s and never collapsing distinct extension annotations).
-  - Added `CompileValue(url string, doc any)` and `(*Cache).CompileValue(url string, doc any)` to compile caller-decoded JSON Schema values (`bool` or `map[string]any`) directly with exact `jsonschema/v6` JSON Pointer `Location`s.
-
-### Performance and correctness fixes
-
-- `schemacompile`:
-  - Replaced multi-pass `scanValue` / `forEachObjectField` scanning with a true single-pass forward-cursor recursive-descent parser and deferred `#/$defs/` reference patching, eliminating `O(depth * N)` re-scanning on deeply nested schemas.
-  - Added zero-copy slicing over an immutable source copy for unescaped keys/descriptions, a hand-written RFC 8259 string unescaper (with UTF-16 surrogate pair and invalid UTF-8 handling matching `encoding/json`), direct JSON value parsing for `const`/`default`/`examples`, adaptive slab sizing, single-type and small-integer/small-rational singletons, and a bounded small-enum cache.
-  - Added chunked zero-`unsafe` `Location` slab allocation and zero-`net/url` RFC 6901 + RFC 3986 path-segment pointer escaping so default `Compile` and `CompileValue` match `jsonschema.NewCompiler()` `Location` strings byte-for-byte on every reachable node.
-  - Configured fallback compilation (`fallbackCompile` / `fallbackCompileValue`) with `DefaultDraft(jsonschema.Draft2020)` and an offline `URLLoader` that rejects all external network and filesystem schema loads.
-  - Scoped `Cache` subtree sharing to `$defs` with isolated per-definition string clones on cache miss so cached definitions never pin parent schema buffers.
+  - Fixed `CompileValue` `float64`-to-`big.Rat` decimal precision (`schemacompile/compile.go`) using shortest decimal formatting (`strconv.FormatFloat(..., 'g', -1, 64)`).
+  - Disabled cross-document `$defs` cache reuse when `\u` escapes or bound references are present, validated `%XX` percent-escapes in fast `$id` URI checks, and fell back to `jsonschema/v6` on duplicate `$defs` keys for last-key-wins parity.
+- `schemavalidate`:
+  - Aligned synthetic `DraftVersion == 0` schema handling (`schemavalidate/validate.go`) for `items` and `additionalItems` with `jsonschema/v6`.
 - `schemaquery`:
-  - Fixed multi-branch stateless `Lookup` / `Type` / `AllowsKey` allocation regression by replacing unconditional heap `compatCache`/`finiteCache`/`seen` map allocations with 32-slot stack-inline deduplication buffers and leaf `finite()` fast paths (~142x less memory on 500-object 25-branch stateless lookups; ~552x less memory on separate field completions).
-  - Eliminated multi-branch `Cursor` expansion churn by widening stack branch buffers to 32, adding read-only zero-copy `Cursor` slice views, adding a `isPureSingleUnion` fast path that avoids `multiSlab` merging on pure union roots, avoiding unnecessary `compatCache` allocations without nested unions, and eliminating stack-buffer heap escapes in `setRaw`/`setRes` (25-branch small-doc cursor walk reduced from 41 allocs / 9.4 KB to 3 allocs / 1.2 KB).
+  - Rejected boolean `false` schemas (including scalar children) in `SelectShapes`, restricted `closedAddl` checks to objects rather than arrays across stateless and `Prepared`/`Cursor` paths, preserved nested pure-union nodes in `Prepared.Lookup`/`Cursor.Nodes()`, pruned dead cyclic branches using finite discriminators before cyclic checks, preserved stateless DFS metadata ordering in `makeBranchSlab`, and enforced `Work`/`Depth` budgets at the entry of `Cursor.StepProperty` and `Cursor.StepItem`.
+
+### Formal verification suite (`formal/tla/`)
+
+- Added a full-codebase TLA+ specification and verification suite in [formal/tla/](formal/tla/README.md) covering all 9 public packages, `yamlview/internal/parser`, and end-to-end workspace/index coordination (19 TLA+ modules, 23 TLC configs including 7 historical `*_BugWitness.cfg` ablations, 3 Go-to-TLA+ NDJSON trace conformance validators, and 18 permanent Go regression tests in `formal/tla/findings_replay_test.go`).
+- Standard `go test ./...` executes all 18 Go regression tests without requiring Java or TLA+ JARs; setting `TOOLKIT_REQUIRE_TLA=1` runs full SANY, TLC, and NDJSON trace conformance checks with an out-of-repo toolchain.
 
 ### Verification
 
-- Verified with Go 1.27.3 across `go vet`, `tools/devtool` unit tests, `lint-repo` (9 public packages, zero `net/*` imports), full `-race` unit and consumer stages, pure-Go (`CGO_ENABLED=0` and `-tags purego`) builds, 5.6M differential `schemacompile` fuzz executions checking exact `Location` and validation equivalence, and all 35 registered behavior ablations.
+- Verified with Go 1.27.3 across `go vet ./...`, `tools/devtool` vet and unit tests, `lint-repo` (141 active files), full `go test -race -count=1 ./...`, all 13 `consumer-stage` suites (1,158 assertions including `index --race`, `workspace --race`, `yamlvalue --race`, `schemaquery --race`, and `properties`), 12 affected CI behavior ablations, and the full `TOOLKIT_REQUIRE_TLA=1` TLA+ suite (19/19 SANY, 23/23 TLC configs including 24.88M-state `ToolkitCoordinatorE2E` and `WorkspaceQueues_Fairness`, and 380-step NDJSON trace conformance).
 
 ## Integration requirements and boundaries
 
@@ -47,6 +56,6 @@ All existing `toolkit-design-6` and `toolkit-design-7` declarations, input/work/
 
 ## Relationship between releases and ongoing development
 
-Published tags and releases keep their original contents. Later changes on `main` do not enter `v0.0.1-alpha.5`, and they do not claim that newer tests were run against this tag. The release workflow creates a release only after full main-branch acceptance, only while the accepted commit is still the remote `main`, and only when the tag is unused; existing releases are never overwritten.
+Published tags and releases keep their original contents. Later changes on `main` do not enter `v0.0.1-alpha.6`, and they do not claim that newer tests were run against this tag. The release workflow creates a release only after full main-branch acceptance, only while the accepted commit is still the remote `main`, and only when the tag is unused; existing releases are never overwritten.
 
 A new version must update `VERSION` and this file explicitly and run the current acceptance process in [DEVELOPMENT.md](DEVELOPMENT.md). This project is still alpha; the public interface is not yet stable.
