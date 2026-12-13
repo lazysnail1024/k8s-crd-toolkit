@@ -60,7 +60,7 @@ func main() {
 }
 ```
 
-Requires **Go 1.27.3**, `CGO_ENABLED=1`, and a native C compiler (for the embedded Tree-sitter YAML grammar; a pure-Go fallback builds with `CGO_ENABLED=0` or `-tags purego`). Exact public signatures, cancellation semantics, and budgets are specified in [CONTRACT.md](CONTRACT.md) (current contract `toolkit-design-8`, release `v0.0.1-alpha.6`).
+Requires **Go 1.27.3**, `CGO_ENABLED=1`, and a native C compiler (for the embedded Tree-sitter YAML grammar; a pure-Go fallback builds with `CGO_ENABLED=0` or `-tags purego`). Exact public signatures, cancellation semantics, and budgets are specified in [CONTRACT.md](CONTRACT.md) (current contract `toolkit-design-8`, release `v0.0.1`).
 
 ## Design Guarantees
 
@@ -83,7 +83,7 @@ Each consumer pins an immutable module version and hash-checked contract snapsho
 
 - [Public API contract (`toolkit-design-8`)](CONTRACT.md)
 - [Contributor build, lint & test guide](DEVELOPMENT.md)
-- [Release notes (`v0.0.1-alpha.6`)](RELEASE_NOTES.md)
+- [Release notes (`v0.0.1`)](RELEASE_NOTES.md)
 - [Formal TLA+ verification suite](formal/tla/README.md)
 - [Embedded YAML grammar provenance & bounded-scanner patch](yamlview/internal/parser/grammar/README.md)
 

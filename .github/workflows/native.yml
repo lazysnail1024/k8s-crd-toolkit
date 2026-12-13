@@ -364,7 +364,7 @@ jobs:
         run: go -C tools/devtool run . verify-ci --inputs artifacts/ci-inputs --sha "${{ github.sha }}" --results "$NEEDS"
 
   release:
-    name: Publish alpha after complete main acceptance
+    name: Publish release after complete main acceptance
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [required]
     runs-on: ubuntu-24.04
@@ -383,8 +383,8 @@ jobs:
         run: |
           set -euo pipefail
           version=$(tr -d '\r\n' < VERSION)
-          if [[ ! "$version" =~ ^0\.0\.1-alpha\.[0-9]+$ ]]; then
-            echo "VERSION is not an approved 0.0.1 alpha: $version" >&2
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(alpha|beta|rc)\.[0-9]+)?$ ]]; then
+            echo "VERSION is not an approved semver release: $version" >&2
             exit 1
           fi
           tag="v${version}"
@@ -401,9 +401,17 @@ jobs:
             echo "Tag $tag already exists without a release; refusing to overwrite it." >&2
             exit 1
           fi
-          gh release create "$tag" \
-            --repo "$GITHUB_REPOSITORY" \
-            --target "$GITHUB_SHA" \
-            --title "k8s-crd-toolkit ${version}" \
-            --notes-file RELEASE_NOTES.md \
-            --prerelease
+          if [[ "$version" == *-* ]]; then
+            gh release create "$tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "k8s-crd-toolkit ${version}" \
+              --notes-file RELEASE_NOTES.md \
+              --prerelease
+          else
+            gh release create "$tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "k8s-crd-toolkit ${version}" \
+              --notes-file RELEASE_NOTES.md
+          fi
